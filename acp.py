@@ -20,6 +20,7 @@ for _mod in [m for m in sys.modules if m != __name__ and m.startswith(f'{__packa
 from .modules import file_walker
 from .modules.commands import (
     AcpActionsCommand,
+    AcpCheckpointDiffCommand,
     AcpCommand,
     AcpInputCommand,
     AcpInterruptCommand,

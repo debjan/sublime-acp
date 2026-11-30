@@ -1,6 +1,6 @@
 """Git-based turn summaries and optional daemon-turn checkpoints.
 
-Snapshots ``git status`` + ``HEAD`` + per-file content hashes before each
+Checkpoints ``git status`` + ``HEAD`` + per-file content hashes before each
 prompt and renders a markdown summary afterwards, so only the current
 turn's changes are reported even when the tree was already dirty. Optional
 checkpoint refs preserve worktree and index state, including new files.
@@ -24,13 +24,15 @@ from typing import Any
 MAX_FILES = 10
 MAX_LINES_PER_FILE = 100
 MAX_TOTAL_CHARS = 12000
-MAX_SNAPSHOT_FILES = 100
-MAX_SNAPSHOT_BYTES = 200_000
+MAX_CHECKPOINT_FILES = 100
+MAX_CHECKPOINT_BYTES = 200_000
 
 GIT_SUMMARY_OFF = 'off'
 GIT_SUMMARY_COUNTS = 'counts'
 GIT_SUMMARY_DIFF = 'diff'
 GIT_CHECKPOINT_RETENTION = 100
+CHECKPOINT_PREFIX = 'refs/acp/checkpoints/'
+CHECKPOINT_BASELINE_PREFIX = 'refs/acp/checkpoint-baselines/'
 
 
 def resolve_mode(value: Any) -> str:
@@ -57,7 +59,7 @@ GIT_TIMEOUT_DIFF = 30
 def _run_git(
     work_dir: str,
     *args: str,
-    timeout: int = GIT_TIMEOUT_QUICK,
+    timeout: int | None = GIT_TIMEOUT_QUICK,
     raise_on_error: bool = False,
     env: dict[str, str] | None = None,
 ) -> str | None:
@@ -107,7 +109,7 @@ def _run_git(
 def _run_git_required(
     work_dir: str,
     *args: str,
-    timeout: int = GIT_TIMEOUT_QUICK,
+    timeout: int | None = GIT_TIMEOUT_QUICK,
     env: dict[str, str] | None = None,
 ) -> str:
     """Run Git and require successful textual output."""
@@ -143,29 +145,77 @@ def _new_checkpoint_paths(status: str) -> list[str]:
     return paths
 
 
-def create_checkpoint(work_dir: str, session_id: str | None, agent_name: str) -> str | None:
-    """Save worktree and index changes under a retained ACP checkpoint ref.
+def _parse_baseline_ref(ref: str) -> tuple[str, str]:
+    """Extract ``(timestamp, session)`` from a baseline refname.
+
+    New baseline refs use ``<timestamp>/<session>``; legacy flat refs use
+    ``<timestamp>-<session>``.
+    """
+    suffix = ref[len(CHECKPOINT_BASELINE_PREFIX):]
+    if '/' in suffix:
+        ns_text, _, session = suffix.partition('/')
+        return ns_text, session or 'unknown'
+    ns_text, _, session = suffix.partition('-')
+    return ns_text, session or 'unknown'
+
+
+def _prune_checkpoint_refs(repo_root: str, prefix: str) -> None:
+    """Keep only the newest ``GIT_CHECKPOINT_RETENTION`` refs under *prefix*."""
+    refs_out = _run_git_required(
+        repo_root, 'for-each-ref', '--format=%(refname)',
+        '--sort=-refname', prefix,
+    )
+    for old_ref in refs_out.splitlines()[GIT_CHECKPOINT_RETENTION:]:
+        _run_git_required(repo_root, 'update-ref', '-d', old_ref)
+
+
+def delete_checkpoint(work_dir: str, ref: str | None) -> None:
+    """Delete a checkpoint or baseline ref under *work_dir*.
+
+    Args:
+        work_dir: Working directory inside or at the Git repository.
+        ref: Full checkpoint or baseline refname to delete; ignored when empty
+            or outside the ACP checkpoint ref prefixes.
+    """
+    if not ref or not any(
+        ref.startswith(prefix) and ref != prefix
+        for prefix in (CHECKPOINT_PREFIX, CHECKPOINT_BASELINE_PREFIX)
+    ):
+        return
+    top_level = _run_git(work_dir, 'rev-parse', '--show-toplevel')
+    if top_level is None or not (repo_root := top_level.strip()):
+        return
+    _run_git_required(repo_root, 'update-ref', '-d', ref)
+
+
+def create_checkpoint(work_dir: str, session_id: str | None, agent_name: str,
+                      baseline: bool = False) -> str | None:
+    """Save the worktree and index state under an ACP checkpoint ref.
 
     Git's stash object keeps staged and unstaged state without changing
     ``HEAD``, the real index, or the worktree. New non-ignored files are
-    included using a temporary index.
+    included using a temporary index. A baseline ref captures pre-turn
+    state and records ``HEAD`` when the worktree is clean.
 
     Args:
         work_dir: Working directory inside or at the Git repository.
         session_id: The ACP session ID for checkpoint naming.
         agent_name: The agent name for checkpoint naming.
+        baseline: Whether to write a hidden pre-turn baseline ref.
 
     Returns:
         The created ref name, or ``None`` when the workdir is not a Git repo
-        or has no tracked or new non-ignored changes.
+        or (for non-baseline checkpoints) has no changes to record.
     """
     top_level = _run_git(work_dir, 'rev-parse', '--show-toplevel')
     if top_level is None:
         return None
     if not (repo_root := top_level.strip()):
         return None
-    if _run_git(repo_root, 'rev-parse', '--verify', 'HEAD') is None:
+    head = _run_git(repo_root, 'rev-parse', '--verify', 'HEAD')
+    if head is None:
         return None
+    safe_session = _sanitize_ref_part(session_id, 'session')
 
     index_path = _run_git_required(repo_root, 'rev-parse', '--git-path', 'index').strip()
     if not os.path.isabs(index_path):
@@ -191,23 +241,193 @@ def create_checkpoint(work_dir: str, session_id: str | None, agent_name: str) ->
 
         checkpoint = _run_git_required(repo_root, 'stash', 'create', env=env).strip()
         if not checkpoint:
-            return None
+            if not baseline:
+                return None
+            checkpoint = head.strip()
 
-        safe_agent = _sanitize_ref_part(agent_name, 'agent')
-        safe_session = _sanitize_ref_part(session_id, 'session')
-        ref = f'refs/acp/checkpoints/{time.time_ns()}-{safe_agent}-{safe_session}'
+        if baseline:
+            ref = f'{CHECKPOINT_BASELINE_PREFIX}{time.time_ns()}/{safe_session}'
+        else:
+            safe_agent = _sanitize_ref_part(agent_name, 'agent')
+            ref = f'{CHECKPOINT_PREFIX}{time.time_ns()}/{safe_agent}/{safe_session}'
         _run_git_required(repo_root, 'update-ref', ref, checkpoint, '0' * len(checkpoint))
 
-        refs_out = _run_git_required(
-            repo_root, 'for-each-ref', '--format=%(refname)', '--sort=-refname', 'refs/acp/checkpoints',
-        )
-        old_refs = refs_out.splitlines()[GIT_CHECKPOINT_RETENTION:]
-        for old_ref in old_refs:
-            _run_git_required(repo_root, 'update-ref', '-d', old_ref)
+        prefix = CHECKPOINT_BASELINE_PREFIX if baseline else CHECKPOINT_PREFIX
+        _prune_checkpoint_refs(repo_root, prefix)
         return ref
     finally:
         if os.path.exists(temp_index):
             os.unlink(temp_index)
+
+
+def _parse_checkpoint_ref(ref: str) -> tuple[str, str, str]:
+    """Extract ``(timestamp, agent, session)`` from a checkpoint refname.
+
+    New refs nest the three components with ``/`` (the only Git-legal
+    separator the refname sanitizer cannot emit). Legacy flat refs use
+    ``<timestamp>-<agent>-<session>`` and are split on the first dash after
+    the timestamp; a legacy agent slug containing dashes may split early.
+    """
+    suffix = ref[len(CHECKPOINT_PREFIX):]
+    parts = suffix.split('/')
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    ns_text, _, remainder = suffix.partition('-')
+    agent, _, session = remainder.partition('-')
+    return ns_text, agent or 'unknown', session or 'unknown'
+
+
+def list_checkpoints(work_dir: str) -> list[dict[str, Any]]:
+    """List saved checkpoint refs for the repository containing *work_dir*.
+
+    Args:
+        work_dir: Working directory inside or at the Git repository.
+
+    Returns:
+        Checkpoint dicts with ``ref``, ``short_sha``, ``created_ns``,
+        ``agent``, ``session``, and ``baseline`` keys, newest first. Empty
+        when the workdir is not a Git repo or no checkpoints exist.
+    """
+    top_level = _run_git(work_dir, 'rev-parse', '--show-toplevel')
+    if top_level is None or not (repo_root := top_level.strip()):
+        return []
+    refs_out = _run_git(
+        repo_root, 'for-each-ref', '--format=%(refname)%00%(objectname)',
+        '--sort=-refname', CHECKPOINT_PREFIX, CHECKPOINT_BASELINE_PREFIX,
+    )
+    if refs_out is None:
+        return []
+    checkpoints: list[dict[str, Any]] = []
+    for line in refs_out.splitlines():
+        fields = line.split('\0')
+        if len(fields) < 2:
+            continue
+        ref, oid = fields[0], fields[1]
+        baseline = ref.startswith(CHECKPOINT_BASELINE_PREFIX)
+        if baseline:
+            ns_text, session = _parse_baseline_ref(ref)
+            agent = ''
+        else:
+            ns_text, agent, session = _parse_checkpoint_ref(ref)
+        try:
+            created_ns = int(ns_text)
+        except ValueError:
+            created_ns = 0
+        checkpoints.append({
+            'ref': ref,
+            'short_sha': oid[:8],
+            'created_ns': created_ns,
+            'agent': agent,
+            'session': session,
+            'baseline': baseline,
+        })
+    checkpoints.sort(key=lambda checkpoint: checkpoint['created_ns'], reverse=True)
+    return checkpoints
+
+
+def _is_valid_diff_refs(prev_ref: str, selected_ref: str) -> bool:
+    """Validate that *selected_ref* is a checkpoint and *prev_ref* is a base ref."""
+    if not selected_ref.startswith(CHECKPOINT_PREFIX) or selected_ref == CHECKPOINT_PREFIX:
+        return False
+    if prev_ref == 'HEAD':
+        return True
+    return any(
+        prev_ref.startswith(prefix) and prev_ref != prefix
+        for prefix in (CHECKPOINT_PREFIX, CHECKPOINT_BASELINE_PREFIX)
+    )
+
+
+def checkpoint_diff(work_dir: str, prev_ref: str, selected_ref: str) -> str | None:
+    """Diff a selected checkpoint tree against its previous checkpoint.
+
+    Args:
+        work_dir: Working directory inside or at the Git repository.
+        prev_ref: The previous checkpoint or baseline ref, or ``HEAD`` when
+            only one checkpoint exists.
+        selected_ref: The selected checkpoint ref, e.g. one returned by
+            :func:`list_checkpoints`.
+
+    Returns:
+        The patch text, or ``None`` when either ref is invalid, the workdir
+        is not a Git repo, a ref is missing, or Git fails.
+    """
+    if not _is_valid_diff_refs(prev_ref, selected_ref):
+        return None
+    top_level = _run_git(work_dir, 'rev-parse', '--show-toplevel')
+    if top_level is None or not (repo_root := top_level.strip()):
+        return None
+    patch = _run_git(
+        repo_root, 'diff', '--no-color', '--no-ext-diff', prev_ref, selected_ref,
+        timeout=GIT_TIMEOUT_DIFF,
+    )
+    if patch is None or not patch.strip():
+        return patch
+    return _format_checkpoint_diff(patch, prev_ref, selected_ref)
+
+
+def _fence_block(body: str, lang: str = '') -> str:
+    """Wrap *body* in a Markdown code fence longer than any backtick run inside it."""
+    max_ticks = max((len(run) for run in re.findall(r'`+', body)), default=0)
+    fence = '`' * max(3, max_ticks + 1)
+    return f'{fence}{lang}\n{body}\n{fence}'
+
+
+def _format_checkpoint_diff(patch: str, prev_ref: str, selected_ref: str) -> str:
+    """Formats a checkpoint patch as Markdown with refs in frontmatter."""
+    sections = [
+        '\n'.join((
+            '---',
+            'diff:',
+            f'  - {prev_ref}',
+            f'  - {selected_ref}',
+            '---',
+        )),
+    ]
+    for file_diff in re.split(r'(?=^diff --git )', patch, flags=re.MULTILINE):
+        if not file_diff:
+            continue
+        lines = file_diff.splitlines()
+        blocks = [f'## {lines[0]}']
+        header: list[str] = []
+        hunks: list[list[str]] = []
+        current_hunk: list[str] | None = None
+        for line in lines[1:]:
+            if line.startswith('@@'):
+                if current_hunk is not None:
+                    hunks.append(current_hunk)
+                current_hunk = [line]
+            elif current_hunk is None:
+                header.append(line)
+            else:
+                current_hunk.append(line)
+        if current_hunk is not None:
+            hunks.append(current_hunk)
+        if header:
+            blocks.append(_fence_block('\n'.join(header), 'shell'))
+        blocks.extend(_fence_block('\n'.join(hunk), 'diff') for hunk in hunks)
+        sections.append('\n\n'.join(blocks))
+    return '\n\n'.join(sections)
+
+
+def open_checkpoint_difftool(work_dir: str, prev_ref: str, selected_ref: str) -> None:
+    """Open the configured GUI difftool for a checkpoint pair.
+
+    Args:
+        work_dir: Working directory inside or at the Git repository.
+        prev_ref: Previous checkpoint or baseline ref, or ``HEAD`` for one
+            checkpoint.
+        selected_ref: Full checkpoint refname to compare against *prev_ref*.
+
+    Raises:
+        RuntimeError: If either ref is invalid, Git cannot start the
+            difftool, or it exits unsuccessfully.
+    """
+    if not _is_valid_diff_refs(prev_ref, selected_ref):
+        raise RuntimeError(f'invalid checkpoint diff refs: {prev_ref}..{selected_ref}')
+    _run_git_required(
+        work_dir, 'difftool', '-g', '-d', prev_ref, selected_ref,
+        timeout=None,
+    )
 
 
 def _parse_status(output: str) -> dict[str, str]:
@@ -245,8 +465,8 @@ def _read_worktree(
                 digest_obj.update(block)
                 if not read_content:
                     continue
-                if len(prefix) < MAX_SNAPSHOT_BYTES:
-                    take = min(len(block), MAX_SNAPSHOT_BYTES - len(prefix))
+                if len(prefix) < MAX_CHECKPOINT_BYTES:
+                    take = min(len(block), MAX_CHECKPOINT_BYTES - len(prefix))
                     prefix += block[:take]
                 else:
                     oversized = True
@@ -266,7 +486,7 @@ def _read_worktree(
         return digest, None, False
 
 
-def snapshot(work_dir: str, include_content: bool = True) -> dict[str, Any] | None:
+def checkpoint(work_dir: str, include_content: bool = True) -> dict[str, Any] | None:
     """Capture git ``HEAD`` + status + file fingerprints; ``None`` when not a repo.
 
     Content blobs let :func:`summarize` isolate the turn's own delta on
@@ -279,7 +499,7 @@ def snapshot(work_dir: str, include_content: bool = True) -> dict[str, Any] | No
         return None
     entries = _parse_status(status)
     blobs: dict[str, dict[str, Any]] = {}
-    for path in list(entries)[:MAX_SNAPSHOT_FILES]:
+    for path in list(entries)[:MAX_CHECKPOINT_FILES]:
         digest, text, binary = _read_worktree(work_dir, path, read_content=include_content)
         blobs[path] = {'hash': digest, 'content': text, 'binary': binary}
     return {'head': head.strip(), 'status': entries, 'blobs': blobs}
@@ -388,7 +608,7 @@ def _detect_turn_entries(
     }
 
     def _changed(path: str) -> bool:
-        """True when *path*'s content differs from the turn-start snapshot."""
+        """True when *path*'s content differs from the turn-start checkpoint."""
         snap = blobs.get(path, {}).get('hash')
         cur = current.get(path, (None, None, False))[0]
         if snap is None or cur is None:
@@ -433,7 +653,7 @@ def summarize(
     """Report only the turn's own changes vs *base*; ``None`` when no change.
 
     Args:
-        base: Snapshot from :func:`snapshot` taken before the turn.
+        base: Checkpoint from :func:`checkpoint` taken before the turn.
         work_dir: Working directory of the git repo.
         include_diff: When ``False``, only the "Changed files" filename list
             is rendered and per-file ``diff`` fences are omitted.
@@ -514,7 +734,7 @@ def summarize(
                 patch += '\n... (truncated)'
             if total + len(patch) > MAX_TOTAL_CHARS:
                 patch = patch[: max(0, MAX_TOTAL_CHARS - total)] + '\n... (truncated)'
-            lines.append(f'\n```diff\n{patch}\n```')
+            lines.append('\n' + _fence_block(patch, 'diff'))
             total += len(patch)
             shown += 1
     lines.append('')

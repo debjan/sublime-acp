@@ -65,19 +65,20 @@ For available options see [configuration.md](docs/configuration.md).
 
 ## Commands
 
-| Palette Command               | Keybinding         | Description                                     |
-| ----------------------------- | ------------------ | ----------------------------------------------- |
-| ACP: Prompt                   | `Alt+Shift+A`      | One-shot prompt (or send to daemon)             |
-| ACP: Session Start            | `Ctrl+Alt+A`       | Start a persistent agent daemon                 |
-| ACP: Session Stop             | `Ctrl+Alt+Shift+A` | Terminate the running daemon                    |
-| ACP: Interrupt Current Prompt | `Ctrl+Break`       | Cancel the in-flight prompt (daemon only)       |
-| ACP: Actions                  | -                  | Run a quick action on the selected text         |
-| ACP: Session Fork             | -                  | Fork the current session                        |
-| ACP: Session Rename           | -                  | Set a local title for the current session       |
-| ACP: Switch Mode              | -                  | Change session mode mid-session                 |
-| ACP: Switch Model             | -                  | Change model mid-session                        |
-| ACP: Switch Session           | -                  | Switch the running daemon to a recent session   |
-| ACP: Switch Thought Level     | -                  | Change reasoning effort mid-session             |
+| Palette Command               | Keybinding         | Description                                   |
+| ----------------------------- | ------------------ | --------------------------------------------- |
+| ACP: Prompt                   | `Alt+Shift+A`      | One-shot prompt (or send to daemon)           |
+| ACP: Session Start            | `Ctrl+Alt+A`       | Start a persistent agent daemon               |
+| ACP: Session Stop             | `Ctrl+Alt+Shift+A` | Terminate the running daemon                  |
+| ACP: Interrupt Current Prompt | `Ctrl+Break`       | Cancel the in-flight prompt (daemon only)     |
+| ACP: Actions                  | -                  | Run a quick action on the selected text       |
+| ACP: Session Fork             | -                  | Fork the current session                      |
+| ACP: Session Rename           | -                  | Set a local title for the current session     |
+| ACP: Checkpoint Diff          | -                  | Diff a checkpoint against its turn baseline   |
+| ACP: Switch Mode              | -                  | Change session mode mid-session               |
+| ACP: Switch Model             | -                  | Change model mid-session                      |
+| ACP: Switch Session           | -                  | Switch the running daemon to a recent session |
+| ACP: Switch Thought Level     | -                  | Change reasoning effort mid-session           |
 
 To enable keyboard shortcut open "Preferences -> Package Settings -> ACP -> Example Key Bindings".
 

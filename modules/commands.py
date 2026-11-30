@@ -6,13 +6,13 @@ import asyncio
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import sublime
 import sublime_plugin
 
 from ..protocol import acp_log
-from . import broadcast, cache, debug_panel, file_walker, ui
+from . import broadcast, cache, debug_panel, file_walker, git_summary, ui
 from .config import (
     CACHE_TTL_DEFAULT,
     DEFAULT_TIMEOUT,
@@ -571,6 +571,164 @@ class AcpInterruptCommand(sublime_plugin.WindowCommand):
                 sublime.status_message('ACP: daemon already stopped')
         if output_view := state.get('output_view'):
             ui.append_to_output_view(output_view, '\n*[Interrupted]*\n')
+
+
+class AcpCheckpointDiffCommand(sublime_plugin.WindowCommand):
+    """Pick a saved checkpoint and show its diff against the turn baseline."""
+
+    def run(self) -> None:
+        """List comparable checkpoints, then diff the selected one."""
+        if is_unloading():
+            sublime.status_message('ACP is reloading, please retry in a moment')
+            return
+        window = self.window
+        window_id = window.id()
+        work_dir = ui.resolve_work_dir(window, window.active_view())
+        try:
+            all_checkpoints = git_summary.list_checkpoints(work_dir)
+        except Exception as exc:
+            acp_log('checkpoint_diff', f'failed to list checkpoints: {exc!r}', window_id)
+            sublime.status_message('ACP: Failed to list checkpoints')
+            return
+        checkpoints = [checkpoint for checkpoint in all_checkpoints if not checkpoint['baseline']]
+        if not checkpoints:
+            sublime.status_message('ACP: No checkpoints saved for this repository')
+            return
+        if not (checkpoint_pairs := self._pair_checkpoints(all_checkpoints)):
+            checkpoint_pairs = [(checkpoints[0], None)]
+        if len(checkpoint_pairs) == 1:
+            self._show_diff(window_id, work_dir, *checkpoint_pairs[0])
+            return
+        items = [
+            sublime.QuickPanelItem(
+                f'{checkpoint["agent"]} · {self._format_time(checkpoint["created_ns"])}',
+                details=checkpoint['session'],
+            )
+            for checkpoint, _ in checkpoint_pairs
+        ]
+        window.show_quick_panel(
+            items,
+            lambda i: self._on_pick(i, window_id, work_dir, checkpoint_pairs),
+            placeholder='Select checkpoint',
+        )
+
+    @staticmethod
+    def _pair_checkpoints(
+        all_checkpoints: list[dict[str, Any]],
+    ) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+        """Pair each checkpoint with its turn baseline or prior checkpoint.
+
+        Args:
+            all_checkpoints: Checkpoints and baselines sorted newest first.
+
+        Returns:
+            ``(checkpoint, previous)`` pairs in newest-first panel order.
+        """
+        previous_non_baseline: dict[str, Any] | None = None
+        baselines_by_session: dict[str, dict[str, Any]] = {}
+        pairs: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        for entry in reversed(all_checkpoints):
+            if entry['baseline']:
+                baselines_by_session[entry['session']] = entry
+                continue
+            previous = baselines_by_session.pop(entry['session'], previous_non_baseline)
+            previous_non_baseline = entry
+            if previous is not None:
+                pairs.append((entry, previous))
+        pairs.reverse()
+        return pairs
+
+    @staticmethod
+    def _format_time(created_ns: Any) -> str:
+        """Render a checkpoint's nanosecond timestamp for the quick panel.
+
+        Args:
+            created_ns: Unix timestamp in nanoseconds, as parsed from the ref.
+
+        Returns:
+            Local ``YYYY-MM-DD HH:MM`` text, or the raw value when unparsable.
+        """
+        try:
+            return ui.format_local_time(int(created_ns) / 1_000_000) or str(created_ns)
+        except (TypeError, ValueError):
+            return str(created_ns)
+
+    def _on_pick(self, index: int, window_id: int, work_dir: str,
+                 checkpoint_pairs: list[tuple[dict[str, Any], dict[str, Any] | None]]) -> None:
+        """Diff the checkpoint chosen in the quick panel, ignoring cancel.
+
+        Args:
+            index: Selected panel row, or ``-1`` on cancel.
+            window_id: Owning window id, carried through the async handoff.
+            work_dir: Repository working directory.
+            checkpoint_pairs: Checkpoint and previous-ref pairs in panel order.
+        """
+        if index == -1:
+            return
+        self._show_diff(window_id, work_dir, *checkpoint_pairs[index])
+
+    def _show_diff(self, window_id: int, work_dir: str,
+                   checkpoint: dict[str, Any],
+                   previous_checkpoint: dict[str, Any] | None) -> None:
+        """Compute the diff off-thread, then open it on the main thread.
+
+        Args:
+            window_id: Owning window id, resolved again before showing the view.
+            work_dir: Repository working directory.
+            checkpoint: A dict returned by :func:`git_summary.list_checkpoints`.
+            previous_checkpoint: Previous checkpoint, or ``None`` to compare
+                the only checkpoint against ``HEAD``.
+        """
+        ref = checkpoint['ref']
+        previous_ref = previous_checkpoint['ref'] if previous_checkpoint else 'HEAD'
+        previous_sha = previous_checkpoint['short_sha'] if previous_checkpoint else 'HEAD'
+        use_guitool = bool(settings().get('git_guitool_checkpoints', False))
+
+        def worker() -> None:
+            guitool_opened = False
+            try:
+                if use_guitool:
+                    try:
+                        git_summary.open_checkpoint_difftool(work_dir, previous_ref, ref)
+                    except RuntimeError as exc:
+                        acp_log(
+                            'checkpoint_diff',
+                            f'git difftool failed for {previous_ref}..{ref}; '
+                            f'falling back to git diff: {exc}',
+                            window_id,
+                        )
+                    else:
+                        guitool_opened = True
+                diff = None if guitool_opened else git_summary.checkpoint_diff(
+                    work_dir, previous_ref, ref,
+                )
+                error = None
+            except Exception as exc:
+                diff, error = None, exc
+
+            def finish() -> None:
+                if error is not None:
+                    acp_log(
+                        'checkpoint_diff',
+                        f'diff failed for {previous_ref}..{ref}: {error!r}',
+                        window_id,
+                    )
+                    sublime.status_message('ACP: Failed to compute checkpoint diff')
+                    return
+                if guitool_opened:
+                    return
+                if not diff or not diff.strip():
+                    sublime.status_message('ACP: Checkpoints match (no diff)')
+                    return
+                window = ui.window_by_id(window_id)
+                if window is None:
+                    return
+                title = f'ACP Diff: {previous_sha} -> {checkpoint["short_sha"]}'
+                ui.create_diff_view(window, title, diff)
+
+            ui.on_main(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
 
 
 class AcpWindowCleanupListener(sublime_plugin.EventListener):

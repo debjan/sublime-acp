@@ -23,6 +23,11 @@
         //     "args": ["--acp", "--model", "auto"]
         // },
         // {
+        //     "title": "Antigravity",
+        //     "cmd": "agy",
+        //     "args": ["acp"],
+        // },
+        // {
         //     "title": "Kiro",
         //     "cmd": "kiro-cli",
         //     "args": ["acp"],
@@ -38,11 +43,6 @@
         //     "cmd": "droid",
         //     "args": ["exec", "--output-format", "acp"],
         //     "model": "custom:OpenRouter-0"
-        // },
-        // {
-        //     "title": "Kimi",
-        //     "cmd": "kimi",
-        //     "args": ["acp"],
         // },
     ],
     // Ignore patterns for autocompletion (besides .gitignore)
@@ -97,9 +97,14 @@
     // Keeps the latest 100 refs under refs/acp/checkpoints; ignored files are omitted.
     "git_turn_checkpoints": false,
 
+    // Open checkpoint diffs with the configured Git GUI difftool instead of a Sublime tab.
+    // Note: Sublime Merge does not support such diffs, neither refs outside default
+    // location nor folder diffs, while tools like Meld or Zed do
+    "git_guitool_checkpoints": false,
+
     // How agent thought chunks (thinking...) are surfaced:
-    //   "enabled"  - thoughts render in the output view as blockquotes (default)
-    //   "disabled" - thoughts are dropped; view shows the reply only
+    //   "enabled"  - thoughts render in the output view as blockquotes
+    //   "disabled" - thoughts are dropped; view shows the reply only (default)
     "thoughts": "disabled",
 
     // How agent tool call results are surfaced in the output view:

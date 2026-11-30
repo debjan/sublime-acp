@@ -125,6 +125,11 @@
               "default": false,
               "description": "Save worktree and index state after each daemon turn under refs/acp/checkpoints/. Keeps the latest 100 refs; ignored files are omitted."
             },
+            "git_guitool_checkpoints": {
+              "type": "boolean",
+              "default": false,
+              "description": "Open checkpoint diffs with the configured Git GUI difftool instead of a Sublime diff tab. If the difftool fails, fall back to the normal Git diff."
+            },
             "turn_end_flash": {
               "type": "boolean",
               "default": true,

@@ -14,12 +14,14 @@ There are two ways to talk to an agent, and they coexist:
 ## Session 1 - a quick one-shot prompt
 
 1. **Open the prompt.** Select Command Palette -> *ACP: Prompt*. With several agents configured, a quick panel asks which one; with a single agent it is picked automatically.
+
 2. **Type your prompt.** The input panel gives you two autocompletes (see [completions.md](completions.md)):
 
    - `@` - file and folder paths in your project, filtered by your `.gitignore` and the `ignore` setting;
    - `/` - the agent's own slash commands, read from the agent during initialization.
 
 3. **Press Enter.** A new scratch tab named *ACP Prompt:* opens and the response streams in as it is produced. Agent thinking chunks appear according to the `thoughts` setting (blockquotes in the tab, or dropped), and each completed or failed tool call appears as a one-line markdown task item according to the `tool_calls` setting.
+
 4. **The session ends.** When the reply finishes the agent subprocess is torn down. Nothing is remembered for the next prompt.
 
 One-shot mode is deliberately read-only: agents are told to **never edit files** and to return diffs with `file:line` annotations instead. If the agent tries a filesystem write through ACP's `fs/writeTextFile` endpoint anyway, it is **denied** (no UI exists to approve it) unless you have an `auto_allow` rule for it.

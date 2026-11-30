@@ -149,7 +149,7 @@ class SubprocessTransport:
         self.reader = proc.stdout
         self.writer = proc.stdin
         _start_stderr_pump(proc)
-        return proc, self.reader, self.writer  # ty:ignore[invalid-return-type]
+        return proc, self.reader, self.writer  # ty:ignore[invalid-explicit-return]
 
     async def cleanup(self) -> None:
         """Gracefully shut down the subprocess and close its writer."""

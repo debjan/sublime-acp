@@ -7,6 +7,7 @@
     { "caption": "ACP: Session Rename", "command": "acp_rename_session" },
     { "caption": "ACP: Session Start", "command": "acp_start" },
     { "caption": "ACP: Session Stop", "command": "acp_stop" },
+    { "caption": "ACP: Checkpoint Diff", "command": "acp_checkpoint_diff" },
     { "caption": "ACP: Switch Mode", "command": "acp_switch_mode" },
     { "caption": "ACP: Switch Model", "command": "acp_switch_model" },
     { "caption": "ACP: Switch Session", "command": "acp_switch_session" },

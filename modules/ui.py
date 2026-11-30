@@ -80,7 +80,7 @@ async def call_on_main(fn: Callable[[], Any]) -> Any:
     return await fut
 
 
-def _focus_snapshot_unsafe(window_id: int) -> tuple:
+def _focus_checkpoint_unsafe(window_id: int) -> tuple:
     """Capture window/focus state; main thread only (no marshaling)."""
     open_ids = [w.id() for w in sublime.windows()]
     if window_id not in open_ids:
@@ -90,14 +90,14 @@ def _focus_snapshot_unsafe(window_id: int) -> tuple:
     return (True, active_id, owner_has_os_focus(window_id))
 
 
-async def _focus_snapshot(window_id: int) -> tuple:
+async def _focus_checkpoint(window_id: int) -> tuple:
     """Capture window/focus state via the main thread.
 
     Raises:
-        Exception: Whatever the main-thread snapshot raised, or a
+        Exception: Whatever the main-thread checkpoint raised, or a
             timeout when the main thread does not answer within 5s.
     """
-    return await asyncio.wait_for(call_on_main(lambda: _focus_snapshot_unsafe(window_id)), 5)
+    return await asyncio.wait_for(call_on_main(lambda: _focus_checkpoint_unsafe(window_id)), 5)
 
 
 def _find_reusable_empty_view(window: sublime.Window) -> sublime.View | None:
@@ -144,6 +144,33 @@ def create_output_view(window: sublime.Window, agent_name: str = '',
     return view
 
 
+def create_diff_view(window: sublime.Window, title: str, text: str) -> sublime.View:
+    """Open *text* in a read-only scratch tab with Markdown syntax.
+
+    Args:
+        window: The window to host the diff view.
+        title: Name shown on the view's tab.
+        text: Patch text to display.
+
+    Returns:
+        The newly created, focused view.
+    """
+    view = window.new_file()
+    view.set_scratch(True)
+    view.set_name(title)
+    view.assign_syntax('Packages/Markdown/Markdown.sublime-syntax')
+    vs = view.settings()
+    vs.set('word_wrap', False)
+    vs.set('line_numbers', False)
+    if font_size := settings().get('font_size'):
+        vs.set('font_size', font_size)
+    _append_text(view, text)
+    view.set_read_only(True)
+    window.focus_view(view)
+    view.set_viewport_position((0, 0), False)
+    return view
+
+
 _one_shot_views: dict[int, sublime.View] = {}
 
 
@@ -170,7 +197,7 @@ def forget_one_shot_view(window_id: int) -> None:
     _one_shot_views.pop(window_id, None)
 
 
-def resolve_work_dir(window: sublime.Window, source_view: sublime.View) -> str:
+def resolve_work_dir(window: sublime.Window, source_view: sublime.View | None) -> str:
     """Resolve the working directory for an ACP session.
 
     Prefers ``project_path``, falls back to ``folder``, then the source
@@ -480,8 +507,8 @@ async def wait_for_window_active(window_id: int, deadline: float | None = None,
         ``True`` when *window_id* is active, else ``False`` on timeout,
         cancellation, or a closed window.
 
-    Sublime API state is snapshotted on the main thread via
-    :func:`call_on_main`; a snapshot failure is treated as transient
+    Sublime API state is checkpointed on the main thread via
+    :func:`call_on_main`; a checkpoint failure is treated as transient
     (keep polling) rather than a cancel.
     """
     running = asyncio.get_running_loop()
@@ -494,12 +521,12 @@ async def wait_for_window_active(window_id: int, deadline: float | None = None,
             except Exception as exc:
                 acp_log('ui', f'cancel check failed: {exc!r}', window_id)
         try:
-            is_open, active_id, os_focus = await _focus_snapshot(window_id)
+            is_open, active_id, os_focus = await _focus_checkpoint(window_id)
         except TIMEOUT_EXCEPTIONS as exc:
-            acp_log('ui', f'focus snapshot timed out - retrying: {exc!r}', window_id)
+            acp_log('ui', f'focus checkpoint timed out - retrying: {exc!r}', window_id)
             is_open, active_id, os_focus = True, None, None
         except Exception as exc:
-            acp_log('ui', f'focus snapshot failed - retrying: {exc!r}', window_id)
+            acp_log('ui', f'focus checkpoint failed - retrying: {exc!r}', window_id)
             is_open, active_id, os_focus = True, None, None
         if not is_open:
             return False
@@ -521,7 +548,7 @@ async def wait_for_window_active(window_id: int, deadline: float | None = None,
 def owner_has_os_focus(window_id: int) -> bool | None:
     """Return whether the OS foreground window belongs to *window_id*.
 
-    Main thread only; daemon threads must go through :func:`_focus_snapshot`.
+    Main thread only; daemon threads must go through :func:`_focus_checkpoint`.
 
     Windows-only (via ``GetForegroundWindow`` vs ``Window.hwnd()``);
     ``None`` on other platforms or when the handle is unavailable, in which
@@ -556,13 +583,13 @@ async def panel_cancel_is_background(window_id: int, elapsed: float) -> bool:
     activation; the cancel latency grace only applies when the active
     window is unknown, never to override a known-active owner.
 
-    Window/focus state is snapshotted on the main thread; a snapshot
+    Window/focus state is checkpointed on the main thread; a checkpoint
     failure returns ``False`` (treat as a genuine cancel).
     """
     try:
-        is_open, active_id, focus = await _focus_snapshot(window_id)
+        is_open, active_id, focus = await _focus_checkpoint(window_id)
     except Exception as exc:
-        acp_log('ui', f'cancel focus snapshot failed: {exc!r}', window_id)
+        acp_log('ui', f'cancel focus checkpoint failed: {exc!r}', window_id)
         return False
     if not is_open:
         return False

@@ -1245,6 +1245,14 @@ def _daemon_thread_main(
                 ),
             )
 
+            async def _discard_turn_baseline(ref: str | None) -> None:
+                if ref is None:
+                    return
+                try:
+                    await call_in_thread(git_summary.delete_checkpoint, work_dir, ref)
+                except Exception as exc:
+                    acp_log('daemon_session', f'git checkpoint baseline cleanup failed: {exc}')
+
             while True:
                 item = await async_queue.get()
                 if item is None:
@@ -1303,9 +1311,18 @@ def _daemon_thread_main(
                 git_mode = git_summary.resolve_mode(settings.get('git_turn_summary', 'counts'))
                 git_checkpoints = bool(settings.get('git_turn_checkpoints', False))
                 show_summary = git_mode != git_summary.GIT_SUMMARY_OFF
+                baseline_sid = sid
+                turn_baseline: str | None = None
+                if git_checkpoints:
+                    try:
+                        turn_baseline = await call_in_thread(
+                            git_summary.create_checkpoint, work_dir, sid, agent_name, True,
+                        )
+                    except Exception as exc:
+                        acp_log('daemon_session', f'git checkpoint baseline failed: {exc}')
                 git_base = (
                     await call_in_thread(
-                        git_summary.snapshot, work_dir, include_content=show_summary,
+                        git_summary.checkpoint, work_dir, include_content=show_summary,
                     )
                     if show_summary or git_checkpoints
                     else None
@@ -1341,6 +1358,7 @@ def _daemon_thread_main(
                             usage_updater,
                         )
                         if conn is None or sid is None:
+                            await _discard_turn_baseline(turn_baseline)
                             acp_log('daemon_session', 'session recovery failed - stopping daemon')
                             break
                         state.set(proc=proc, conn=conn, session_id=sid)
@@ -1373,6 +1391,7 @@ def _daemon_thread_main(
                             )
                         except Exception as exc:
                             acp_log('daemon_session', f'git change check failed: {exc}')
+                checkpoint_saved = False
                 if should_checkpoint:
                     try:
                         checkpoint = await call_in_thread(
@@ -1382,7 +1401,10 @@ def _daemon_thread_main(
                         acp_log('daemon_session', f'git checkpoint failed: {exc}')
                     else:
                         if checkpoint:
+                            checkpoint_saved = True
                             acp_log('daemon_session', f'git checkpoint created: {checkpoint}')
+                if not checkpoint_saved or sid != baseline_sid:
+                    await _discard_turn_baseline(turn_baseline)
                 ui.append_turn_end(
                     output_view,
                     turn_started,
