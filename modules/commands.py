@@ -601,7 +601,7 @@ class AcpCheckpointDiffCommand(sublime_plugin.WindowCommand):
             return
         items = [
             sublime.QuickPanelItem(
-                f'{checkpoint["agent"]} · {self._format_time(checkpoint["created_ns"])}',
+                f'{checkpoint["agent"]} · {self._format_time(checkpoint["created"])}',
                 details=checkpoint['session'],
             )
             for checkpoint, _ in checkpoint_pairs
@@ -639,19 +639,19 @@ class AcpCheckpointDiffCommand(sublime_plugin.WindowCommand):
         return pairs
 
     @staticmethod
-    def _format_time(created_ns: Any) -> str:
-        """Render a checkpoint's nanosecond timestamp for the quick panel.
+    def _format_time(created: Any) -> str:
+        """Render a checkpoint's Unix-seconds timestamp for the quick panel.
 
         Args:
-            created_ns: Unix timestamp in nanoseconds, as parsed from the ref.
+            created: Unix timestamp in seconds, as parsed from the ref.
 
         Returns:
             Local ``YYYY-MM-DD HH:MM`` text, or the raw value when unparsable.
         """
         try:
-            return ui.format_local_time(int(created_ns) / 1_000_000) or str(created_ns)
+            return ui.format_local_time(int(created)) or str(created)
         except (TypeError, ValueError):
-            return str(created_ns)
+            return str(created)
 
     def _on_pick(self, index: int, window_id: int, work_dir: str,
                  checkpoint_pairs: list[tuple[dict[str, Any], dict[str, Any] | None]]) -> None:

@@ -31,6 +31,7 @@ GIT_SUMMARY_OFF = 'off'
 GIT_SUMMARY_COUNTS = 'counts'
 GIT_SUMMARY_DIFF = 'diff'
 GIT_CHECKPOINT_RETENTION = 100
+_CHECKPOINT_TIMESTAMP_RETRIES = 3
 CHECKPOINT_PREFIX = 'refs/acp/checkpoints/'
 CHECKPOINT_BASELINE_PREFIX = 'refs/acp/checkpoint-baselines/'
 
@@ -145,6 +146,19 @@ def _new_checkpoint_paths(status: str) -> list[str]:
     return paths
 
 
+def _parse_timestamp(text: str) -> int:
+    """Parse a refname timestamp as Unix seconds.
+
+    Refs written before the switch to second granularity store nanoseconds,
+    so absurdly large values are scaled down to keep ordering consistent.
+    """
+    try:
+        value = int(text)
+    except ValueError:
+        return 0
+    return value // 1_000_000_000 if value > 99_999_999_999 else value
+
+
 def _parse_baseline_ref(ref: str) -> tuple[str, str]:
     """Extract ``(timestamp, session)`` from a baseline refname.
 
@@ -153,10 +167,10 @@ def _parse_baseline_ref(ref: str) -> tuple[str, str]:
     """
     suffix = ref[len(CHECKPOINT_BASELINE_PREFIX):]
     if '/' in suffix:
-        ns_text, _, session = suffix.partition('/')
-        return ns_text, session or 'unknown'
-    ns_text, _, session = suffix.partition('-')
-    return ns_text, session or 'unknown'
+        ts_text, _, session = suffix.partition('/')
+        return ts_text, session or 'unknown'
+    ts_text, _, session = suffix.partition('-')
+    return ts_text, session or 'unknown'
 
 
 def _prune_checkpoint_refs(repo_root: str, prefix: str) -> None:
@@ -167,6 +181,40 @@ def _prune_checkpoint_refs(repo_root: str, prefix: str) -> None:
     )
     for old_ref in refs_out.splitlines()[GIT_CHECKPOINT_RETENTION:]:
         _run_git_required(repo_root, 'update-ref', '-d', old_ref)
+
+
+def _create_checkpoint_ref(repo_root: str, prefix: str, suffix: str, checkpoint: str) -> str:
+    """Create ``<prefix><timestamp>/<suffix>`` pointing at *checkpoint*.
+
+    Timestamps have second granularity, so a refname can already exist when two
+    daemons or a backwards clock step land on the same second. Each collision
+    bumps the timestamp by one second instead of failing the checkpoint.
+
+    Args:
+        repo_root: Repository root passed to Git.
+        prefix: Checkpoint or baseline ref prefix, ending in ``/``.
+        suffix: Sanitized refname components below the timestamp.
+        checkpoint: Object ID the new ref should point at.
+
+    Returns:
+        The created refname.
+
+    Raises:
+        RuntimeError: When Git fails for a reason other than an existing ref,
+            or when no free second is found within ``_CHECKPOINT_TIMESTAMP_RETRIES``.
+    """
+    timestamp = int(time.time())
+    last = timestamp + _CHECKPOINT_TIMESTAMP_RETRIES
+    for candidate in range(timestamp, last):
+        ref = f'{prefix}{candidate}/{suffix}'
+        try:
+            _run_git_required(repo_root, 'update-ref', ref, checkpoint, '0' * len(checkpoint))
+        except RuntimeError as exc:
+            if 'already exists' not in str(exc):
+                raise
+            continue
+        return ref
+    raise RuntimeError(f'git update-ref failed: no free checkpoint ref near {timestamp}')
 
 
 def delete_checkpoint(work_dir: str, ref: str | None) -> None:
@@ -246,13 +294,11 @@ def create_checkpoint(work_dir: str, session_id: str | None, agent_name: str,
             checkpoint = head.strip()
 
         if baseline:
-            ref = f'{CHECKPOINT_BASELINE_PREFIX}{time.time_ns()}/{safe_session}'
+            prefix, suffix = CHECKPOINT_BASELINE_PREFIX, safe_session
         else:
-            safe_agent = _sanitize_ref_part(agent_name, 'agent')
-            ref = f'{CHECKPOINT_PREFIX}{time.time_ns()}/{safe_agent}/{safe_session}'
-        _run_git_required(repo_root, 'update-ref', ref, checkpoint, '0' * len(checkpoint))
-
-        prefix = CHECKPOINT_BASELINE_PREFIX if baseline else CHECKPOINT_PREFIX
+            prefix = CHECKPOINT_PREFIX
+            suffix = f'{_sanitize_ref_part(agent_name, "agent")}/{safe_session}'
+        ref = _create_checkpoint_ref(repo_root, prefix, suffix, checkpoint)
         _prune_checkpoint_refs(repo_root, prefix)
         return ref
     finally:
@@ -272,9 +318,9 @@ def _parse_checkpoint_ref(ref: str) -> tuple[str, str, str]:
     parts = suffix.split('/')
     if len(parts) == 3:
         return parts[0], parts[1], parts[2]
-    ns_text, _, remainder = suffix.partition('-')
+    ts_text, _, remainder = suffix.partition('-')
     agent, _, session = remainder.partition('-')
-    return ns_text, agent or 'unknown', session or 'unknown'
+    return ts_text, agent or 'unknown', session or 'unknown'
 
 
 def list_checkpoints(work_dir: str) -> list[dict[str, Any]]:
@@ -284,9 +330,9 @@ def list_checkpoints(work_dir: str) -> list[dict[str, Any]]:
         work_dir: Working directory inside or at the Git repository.
 
     Returns:
-        Checkpoint dicts with ``ref``, ``short_sha``, ``created_ns``,
-        ``agent``, ``session``, and ``baseline`` keys, newest first. Empty
-        when the workdir is not a Git repo or no checkpoints exist.
+        Checkpoint dicts with ``ref``, ``short_sha``, ``created`` (Unix
+        seconds), ``agent``, ``session``, and ``baseline`` keys, newest first.
+        Empty when the workdir is not a Git repo or no checkpoints exist.
     """
     top_level = _run_git(work_dir, 'rev-parse', '--show-toplevel')
     if top_level is None or not (repo_root := top_level.strip()):
@@ -305,23 +351,19 @@ def list_checkpoints(work_dir: str) -> list[dict[str, Any]]:
         ref, oid = fields[0], fields[1]
         baseline = ref.startswith(CHECKPOINT_BASELINE_PREFIX)
         if baseline:
-            ns_text, session = _parse_baseline_ref(ref)
+            ts_text, session = _parse_baseline_ref(ref)
             agent = ''
         else:
-            ns_text, agent, session = _parse_checkpoint_ref(ref)
-        try:
-            created_ns = int(ns_text)
-        except ValueError:
-            created_ns = 0
+            ts_text, agent, session = _parse_checkpoint_ref(ref)
         checkpoints.append({
             'ref': ref,
             'short_sha': oid[:8],
-            'created_ns': created_ns,
+            'created': _parse_timestamp(ts_text),
             'agent': agent,
             'session': session,
             'baseline': baseline,
         })
-    checkpoints.sort(key=lambda checkpoint: checkpoint['created_ns'], reverse=True)
+    checkpoints.sort(key=lambda checkpoint: checkpoint['created'], reverse=True)
     return checkpoints
 
 
@@ -387,7 +429,8 @@ def _format_checkpoint_diff(patch: str, prev_ref: str, selected_ref: str) -> str
         if not file_diff:
             continue
         lines = file_diff.splitlines()
-        blocks = [f'## {lines[0]}']
+        filename = lines[0][lines[0].find('a/') + 2:lines[0].find('b/') - 1]
+        blocks = [f'[{filename}]({filename})']
         header: list[str] = []
         hunks: list[list[str]] = []
         current_hunk: list[str] | None = None
