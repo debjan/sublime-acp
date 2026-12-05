@@ -60,7 +60,7 @@ flowchart LR
 
 - **Interrupt** (`Ctrl+Break`) sends `$/cancelRequest` via `conn.cancel_pending_request(msg_id)` - the connection and session stay alive; no respawn needed.
 - **Idle timeout** - a timer checks every 30 s; after `daemon_idle_timeout` seconds of inactivity the daemon shuts itself down. A pending permission prompt counts as activity, so the idle timer never kills a daemon while a prompt is open (`permission_pending` flag).
-- **Manual stop / window close** - posts a `None` sentinel to the queue, joins the thread (5 s timeout; on timeout the process group is force-killed), resets state, and removes the registry entry.
+- **Manual stop / window close / project switch or close** - posts a `None` sentinel to the queue, joins the thread (5 s timeout; on timeout the process group is force-killed), resets state, and removes the registry entry. A project switch or close stops the daemon because it was spawned with the previous project's cwd.
 
 ## Manual requests (debug only)
 

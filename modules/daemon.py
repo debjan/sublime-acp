@@ -113,6 +113,8 @@ class DaemonState:
         self.usage_size: int | None = None
         self.agent_caps: dict | None = None
         self.work_dir: str | None = None
+        self.project_file: str | None = None
+        self.project_folders: tuple[str, ...] = ()
         self.model: str | None = None
         self.permissions_config: dict | None = None
         self.session_prompt: str | None = None
@@ -217,6 +219,8 @@ class DaemonState:
             self.usage_size = None
             self.agent_caps = None
             self.work_dir = None
+            self.project_file = None
+            self.project_folders = ()
             self.model = None
             self.permissions_config = None
             self.session_prompt = None

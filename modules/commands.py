@@ -457,6 +457,8 @@ class AcpStartCommand(sublime_plugin.WindowCommand):
             is_busy=True,  # busy during init
             env=env,
             auth=auth,
+            project_file=self.window.project_file_name(),
+            project_folders=tuple(self.window.folders()),
         )
         set_state(window_id, state)
 
@@ -732,12 +734,66 @@ class AcpCheckpointDiffCommand(sublime_plugin.WindowCommand):
 
 
 class AcpWindowCleanupListener(sublime_plugin.EventListener):
-    """Drop per-window ephemeral state when a window closes."""
+    """Drop per-window ephemeral state when a window closes.
+
+    Also stops the daemon when its window switches to or closes a project:
+    the agent subprocess is spawned with the cwd captured at start, so
+    keeping it alive would leave it working in the previous project.
+    """
 
     def on_pre_close_window(self, window):
         _pending_drafts.pop(window.id(), None)
         ui.clear_pending_input_panel(window.id())
         ui.forget_one_shot_view(window.id())
+
+    def on_load_project(self, window):
+        """Stop the daemon when the window switched to a different project."""
+        self._stop_on_project_change(window.id())
+
+    def on_pre_close_project(self, window):
+        """Stop the daemon once the project has actually closed."""
+        window_id = window.id()
+        # Deferred: the project is still active while this callback runs.
+        sublime.set_timeout(lambda: self._stop_on_closed_project(window_id), 0)
+
+    def _stop_on_closed_project(self, window_id: int) -> None:
+        """Stop the daemon if *window_id* ended up with no project.
+
+        A switch loads the replacement project before this runs, and
+        ``on_load_project`` already stopped the daemon, so only a real close
+        reaches the comparison.
+        """
+        window = ui.window_by_id(window_id)
+        if window is not None and window.project_file_name() is None:
+            self._stop_on_project_change(window_id)
+
+    def _stop_on_project_change(self, window_id: int) -> None:
+        """Stop the daemon in *window_id* if its project context changed.
+
+        Uses the identity captured when the daemon started, so reloading the
+        same project is a no-op, while switching or closing it stops the agent
+        that would otherwise keep running in the previous project's cwd.
+        """
+        window = ui.window_by_id(window_id)
+        if window is None:
+            return
+        state = get_state(window_id)
+        if state is None or not state.is_running():
+            return
+        unchanged = (
+            state.get('project_file') == window.project_file_name()
+            and state.get('project_folders') == tuple(window.folders())
+        )
+        if unchanged:
+            return
+        agent_name = state.get('agent_name') or 'unknown'
+        acp_log('daemon_session', f'project changed - stopping "{agent_name}"', window_id)
+        _stop_daemon_async(
+            window_id,
+            on_done=lambda: sublime.status_message(
+                f'Agent "{agent_name}" stopped (project changed)'
+            ),
+        )
 
     def on_activated(self, view):
         """Reopen a prompt input panel deferred while the window was away."""
