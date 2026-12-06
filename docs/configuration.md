@@ -52,7 +52,7 @@ With more than one entry, a quick panel lets you pick; a single entry is auto-se
 ]
 ```
 
-Checkpoints saved by `git_turn_checkpoints` can be browsed with **ACP: Checkpoint Diff** (command palette): pick a checkpoint to open a read-only tab showing `git diff` against its turn baseline (or prior checkpoint). Set `git_guitool_checkpoints` to `true` to use the configured Git diff `guitool` instead.
+Checkpoints saved by `git_turn_checkpoints` can be browsed with **ACP: Checkpoint Diff** (command palette): pick a checkpoint to open a read-only tab showing `git diff` against its turn baseline (or prior checkpoint). Set `git_guitool_checkpoints` to `true` to use the configured Git diff `guitool` instead. Untracked files Git cannot read - typically locked by another application - are skipped so the rest of the checkpoint is still saved.
 
 Flash settings never take focus. A turn that ends (or a prompt that blocks while the agent works) never raises a window: the owning window gets a desktop toast named after its project folder (only while more than one window is open), and a prompt panel stays queued until you focus that window. Nothing is sent while another Sublime window has focus; on Windows the toast is also skipped while you are looking at the owning window itself. macOS and Linux cannot read which application is frontmost, so they still notify there - a redundant toast beats a missed one.
 

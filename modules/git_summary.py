@@ -21,6 +21,8 @@ import time
 from itertools import islice
 from typing import Any
 
+from ..protocol import acp_log
+
 MAX_FILES = 10
 MAX_LINES_PER_FILE = 100
 MAX_TOTAL_CHARS = 12000
@@ -146,6 +148,31 @@ def _new_checkpoint_paths(status: str) -> list[str]:
     return paths
 
 
+def _add_untracked_paths(repo_root: str, paths: list[str],
+                         env: dict[str, str]) -> list[str]:
+    """Stage *paths* into the temporary index, skipping paths Git cannot read."""
+    if not paths:
+        return []
+    try:
+        _run_git_required(repo_root, 'add', '-f', '-A', '--', *paths, env=env)
+    except RuntimeError as exc:
+        if 'timed out' in str(exc):
+            raise
+        skipped: list[str] = []
+        for path in paths:
+            try:
+                _run_git_required(repo_root, 'add', '-f', '--', path, env=env)
+            except RuntimeError:
+                skipped.append(path)
+        if skipped:
+            acp_log(
+                'git_summary',
+                f'checkpoint skipped unreadable paths: {", ".join(skipped)}',
+            )
+        return skipped
+    return []
+
+
 def _parse_timestamp(text: str) -> int:
     """Parse a refname timestamp as Unix seconds.
 
@@ -242,8 +269,10 @@ def create_checkpoint(work_dir: str, session_id: str | None, agent_name: str,
 
     Git's stash object keeps staged and unstaged state without changing
     ``HEAD``, the real index, or the worktree. New non-ignored files are
-    included using a temporary index. A baseline ref captures pre-turn
-    state and records ``HEAD`` when the worktree is clean.
+    included using a temporary index; unreadable ones (file locked by
+    another application, say) are skipped instead of failing the checkpoint.
+    A baseline ref captures pre-turn state and records ``HEAD`` when the
+    worktree is clean.
 
     Args:
         work_dir: Working directory inside or at the Git repository.
@@ -285,7 +314,7 @@ def create_checkpoint(work_dir: str, session_id: str | None, agent_name: str,
 
         status = _run_git_required(repo_root, 'status', '--porcelain=v1', '-z', '--untracked-files=all')
         if new_paths := _new_checkpoint_paths(status):
-            _run_git_required(repo_root, 'add', '-f', '-A', '--', *new_paths, env=env)
+            _add_untracked_paths(repo_root, new_paths, env)
 
         checkpoint = _run_git_required(repo_root, 'stash', 'create', env=env).strip()
         if not checkpoint:
