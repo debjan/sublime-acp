@@ -30,20 +30,23 @@ With more than one entry, a quick panel lets you pick; a single entry is auto-se
 
 ### Prompts and context
 
-| Setting                   | Default     | Purpose                                                                                                                          |
-| ------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `session_prompt`          |             | Custom session prompt prepended to agent session                                                                                 |
-| `attach_selection`        | `false`     | Auto-attach current selection as context (`@path:line-line`)                                                                     |
-| `context_usage`           | `true`      | Show context token usage in the status bar (e.g. `ctx 27% (53k/200k)`)                                                           |
-| `git_turn_summary`        | `"counts"`  | Turn-end git summary: `"diff"` (filenames + patches), `"counts"` (filenames + change counts), `false` (off). `true` = `"counts"` |
-| `git_turn_checkpoints`    | `false`     | Save worktree and index state after each daemon turn under `refs/acp/checkpoints/`; keeps the latest 100 refs.                   |
-| `git_guitool_checkpoints` | `false`     | Open checkpoint comparisons with `git difftool -g -d` instead of a Sublime diff tab                                              |
-| `turn_end_flash`          | `true`      | Desktop toast (never focus steal) when an agent turn ends                                                                        |
-| `prompt_flash`            | `true`      | Desktop toast for permission prompts and elicitation questions                                                                   |
-| `notify_command`          | `""`        | External notification program run instead of the system toast; the message is appended as its last argument                      |
-| `actions`                 | (see below) | Custom quick actions shown in the prompt panel                                                                                   |
+| Setting                            | Default     | Purpose                                                                                                                          |
+| ---------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `session_prompt`                   |             | Custom session prompt prepended to agent session                                                                                 |
+| `attach_selection`                 | `false`     | Attach current selection as context: `false`, `"text"` (`@path:line-line`) or `"embedded"` (content blocks)                      |
+| `embedded_context`                 | `false`     | Embed files for `@path` / `@path:10-20` mentions when the agent advertises `embeddedContext`                                     |
+| `embedded_context_max_bytes`       | `65536`     | Byte ceiling for one embedded block; larger files are sent as `resource_link`                                                    |
+| `embedded_context_max_total_bytes` | `131072`    | Byte ceiling for all embedded blocks of one prompt                                                                               |
+| `context_usage`                    | `true`      | Show context token usage in the status bar (e.g. `ctx 27% (53k/200k)`)                                                           |
+| `git_turn_summary`                 | `"counts"`  | Turn-end git summary: `"diff"` (filenames + patches), `"counts"` (filenames + change counts), `false` (off). `true` = `"counts"` |
+| `git_turn_checkpoints`             | `false`     | Save worktree and index state after each daemon turn under `refs/acp/checkpoints/`; keeps the latest 100 refs.                   |
+| `git_guitool_checkpoints`          | `false`     | Open checkpoint comparisons with `git difftool -g -d` instead of a Sublime diff tab                                              |
+| `turn_end_flash`                   | `true`      | Desktop toast (never focus steal) when an agent turn ends                                                                        |
+| `prompt_flash`                     | `true`      | Desktop toast for permission prompts and elicitation questions                                                                   |
+| `notify_command`                   | `""`        | External notification program run instead of the system toast; the message is appended as its last argument                      |
+| `actions`                          | (see below) | Custom quick actions shown in the prompt panel                                                                                   |
 
-`actions` entries appear as ready-made prompts for selected text via the command palette -> *ACP: Actions*. The selected text is always embedded in an action prompt as a fenced code block, independent of the `attach_selection` setting:
+`actions` entries appear as ready-made prompts for selected text via the command palette -> *ACP: Actions*. The selected text is always attached to an action prompt, independent of the `attach_selection` setting: as a fenced block, or as embedded content when `attach_selection` is `"embedded"`:
 
 ```jsonc
 "actions": [
@@ -53,6 +56,17 @@ With more than one entry, a quick panel lets you pick; a single entry is auto-se
 ```
 
 Checkpoints saved by `git_turn_checkpoints` can be browsed with **ACP: Checkpoint Diff** (command palette): pick a checkpoint to open a read-only tab showing `git diff` against its turn baseline (or prior checkpoint). Set `git_guitool_checkpoints` to `true` to use the configured Git diff `guitool` instead. Untracked files Git cannot read - typically locked by another application - are skipped so the rest of the checkpoint is still saved.
+
+### Embedded context
+
+Agents that advertise `promptCapabilities.embeddedContext` accept file content inside the `session/prompt` request itself, so the plugin can send bytes instead of a path the agent has to read. Two settings use this:
+
+- `attach_selection: "embedded"` sends the selection's file content as a `resource` block. The prompt still carries the `@path:10-20` reference, so the agent knows where the content came from. For files open with unsaved changes the live buffer text is sent, which is the content an agent's `fs/read_text_file` request cannot see. Untitled views fall back to a fenced code block.
+- `embedded_context: true` embeds files for `@path` and `@path:10-20` mentions typed in the prompt. Unresolved mentions are logged and left as plain text.
+
+Content that cannot be embedded degrades instead of failing: files over `embedded_context_max_bytes`, binaries and exhausted per-turn budgets are sent as a `resource_link` (URI, name, MIME type, size) so the agent can still read them on its own. Agents without `embeddedContext` receive exactly the same prompt text as before - the blocks are dropped before sending, and `attach_selection: "embedded"` behaves like `"text"`.
+
+The output view lists what was actually attached (`[attached: rpc.py:1276-1291]`), and the debug log records the block shape of every prompt (`prompt blocks: text, resource`).
 
 Flash settings never take focus. A turn that ends (or a prompt that blocks while the agent works) never raises a window: the owning window gets a desktop toast named after its project folder (only while more than one window is open), and a prompt panel stays queued until you focus that window. Nothing is sent while another Sublime window has focus; on Windows the toast is also skipped while you are looking at the owning window itself. macOS and Linux cannot read which application is frontmost, so they still notify there - a redundant toast beats a missed one.
 

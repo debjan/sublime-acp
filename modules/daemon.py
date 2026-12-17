@@ -32,6 +32,7 @@ from ..protocol import (
     signal_process_group,
     supports_close,
     supports_delete,
+    supports_embedded_context,
     supports_fork,
     supports_list,
     supports_load,
@@ -163,10 +164,11 @@ class DaemonState:
 
         Args:
             method: One of ``'resume'``, ``'load'``, ``'resume_or_load'``,
-                ``'list'``, ``'close'``, ``'delete'``, or ``'fork'``, mapping
-                to ``session/resume``, ``session/load``, either of those,
-                ``session/list``, ``session/close``, ``session/delete``,
-                or ``session/fork``.
+                ``'list'``, ``'close'``, ``'delete'``, ``'fork'``, or
+                ``'embedded_context'``, mapping to ``session/resume``,
+                ``session/load``, either of those, ``session/list``,
+                ``session/close``, ``session/delete``, ``session/fork``, or
+                ``promptCapabilities.embeddedContext``.
 
         Returns:
             ``True`` when the cached ``agent_caps`` advertises the method.
@@ -187,6 +189,8 @@ class DaemonState:
             return supports_delete(caps)
         if method == 'fork':
             return supports_fork(caps)
+        if method == 'embedded_context':
+            return supports_embedded_context(caps)
         raise ValueError(f'Unknown capability method: {method!r}')
 
     def reset(self, stop_idle_timer_func=None) -> None:
@@ -708,6 +712,7 @@ def _run_acp_worker(
     settings,
     permissions_config: dict | None = None,
     auth: bool | None = None,
+    attachments: list | None = None,
 ) -> None:
     """Run a one-shot ACP worker thread for a single prompt.
 
@@ -724,10 +729,12 @@ def _run_acp_worker(
         settings: Sublime settings dictionary.
         permissions_config: Optional permissions configuration.
         auth: Optional authentication flag.
+        attachments: Optional embedded content blocks built on the main thread;
+            dropped by ``rpc.acp`` when the agent lacks ``embeddedContext``.
     """
     on_chunk = ui.make_stream_callback(output_view)
     window_id = output_view.window().id() if output_view.window() is not None else None
-    args = (on_chunk, cmd, prompt, model, session_prompt, work_dir, env, timeout, session_id, settings, permissions_config, auth, window_id)
+    args = (on_chunk, cmd, prompt, model, session_prompt, work_dir, env, timeout, session_id, settings, permissions_config, auth, window_id, attachments)
     thread = threading.Thread(target=_worker_thread, args=args, daemon=True)
 
     acp_log('worker', f'one-shot worker started: cmd={cmd}, model={model}, session_id={session_id}', window_id)
@@ -765,6 +772,7 @@ def _worker_thread(
     permissions_config: dict | None = None,
     auth: bool | None = None,
     window_id: int | None = None,
+    attachments: list | None = None,
 ):
     """Worker thread function for one-shot ACP requests.
 
@@ -781,6 +789,8 @@ def _worker_thread(
         settings: Sublime settings dictionary.
         permissions_config: Optional permissions configuration.
         auth: Optional authentication flag.
+        window_id: Owning window id for logging.
+        attachments: Optional embedded content blocks built on the main thread.
     """
     async def async_wrapper():
         current_env = _build_env(env)
@@ -802,6 +812,7 @@ def _worker_thread(
             thoughts_mode=settings.get('thoughts', 'enabled') if settings else 'enabled',
             show_tool_calls=tool_calls_mode == 'enabled',
             diagnostics=init_diagnostics,
+            extra_blocks=attachments,
         )
         if status == STATUS_ERROR or result_session_id is None:
             reason = init_failure_text(init_diagnostics)
@@ -909,6 +920,49 @@ def _handle_daemon_stopped(state: DaemonState, window_id: int) -> None:
     sublime.status_message('ACP daemon stopped unexpectedly')
 
 
+def _cached_supports_embedded(cmd: list) -> bool | None:
+    """Return cached ``embeddedContext`` support for *cmd*, or ``None`` if unknown."""
+    try:
+        agents = cache.load_agents(_cache_dir())
+        entry = cache.get_entry(agents, cmd)
+    except Exception as exc:
+        acp_log('daemon', f'failed to read cached capabilities: {exc!r}')
+        return None
+    caps = entry.get('capabilities')
+    if not isinstance(caps, dict) or 'result' not in caps:
+        return None
+    agent_caps = (caps.get('result') or {}).get('agentCapabilities')
+    return supports_embedded_context(agent_caps)
+
+
+def _prepare_prompt_payload(
+    output_view,
+    prompt: str,
+    source_view,
+    *,
+    force_selection: bool,
+    allow_embedded: bool,
+    log_scope: str,
+    window_id: int | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Build prompt text plus embedded blocks and record the turn in *output_view*."""
+    mode = ui.resolve_attach_mode(force_selection)
+    if mode == 'embedded' and not allow_embedded:
+        acp_log(log_scope, 'agent lacks embeddedContext - attaching selections as text',
+                window_id)
+        mode = 'text'
+    raw_prompt = prompt
+    prompt, attachments = ui.build_prompt_payload(
+        prompt, source_view, mode=mode, force=force_selection,
+        allow_embedded=allow_embedded,
+    )
+    ui.append_prompt_turn(
+        output_view, raw_prompt, source_view,
+        force_selection=force_selection, attachments=attachments,
+    )
+    return prompt, attachments
+
+
 def _execute_prompt_daemon(prompt: str, source_view,
                            force_selection: bool = False) -> None:
     """Execute a prompt in a persistent daemon session."""
@@ -935,10 +989,13 @@ def _execute_prompt_daemon(prompt: str, source_view,
         agent_name,
     )
 
-    ui.append_prompt_turn(output_view, prompt, source_view,
-                          force_selection=force_selection)
-    prompt = ui.attach_selection_to_prompt(prompt, source_view,
-                                           force=force_selection)
+    prompt, attachments = _prepare_prompt_payload(
+        output_view, prompt, source_view,
+        force_selection=force_selection,
+        allow_embedded=state.supports('embedded_context'),
+        log_scope='daemon_session',
+        window_id=window_id,
+    )
 
     state.set(is_busy=True, has_replied=False, last_activity=time.monotonic())
 
@@ -949,10 +1006,14 @@ def _execute_prompt_daemon(prompt: str, source_view,
             _handle_daemon_stopped(state, window_id)
             return
         async def _enqueue():
-            await queue.put(prompt)
+            await queue.put((prompt, attachments))
         try:
             asyncio.run_coroutine_threadsafe(_enqueue(), loop)
-            acp_log('daemon_session', f'prompt enqueued to daemon ({len(prompt)} chars)', window_id)
+            acp_log(
+                'daemon_session',
+                f'prompt enqueued to daemon ({len(prompt)} chars, {len(attachments)} blocks)',
+                window_id,
+            )
         except RuntimeError:
             _handle_daemon_stopped(state, window_id)
 
@@ -988,20 +1049,28 @@ def execute_prompt(
         agent_name: Name of the agent for the output view title.
         settings: Sublime settings dictionary.
         auth: Optional authentication flag.
+        force_selection: Attach the current selection even when
+            ``attach_selection`` is disabled (quick-action prompts).
     """
     output_view = ui.get_one_shot_view(window, agent_name, role='daemon')
 
     work_dir = ui.resolve_work_dir(window, source_view)
 
-    ui.append_prompt_turn(output_view, prompt, source_view,
-                          force_selection=force_selection)
-    prompt = ui.attach_selection_to_prompt(prompt, source_view,
-                                           force=force_selection)
+    # Capabilities are only known after ``initialize``, which happens on the
+    # worker thread; honor cached capabilities up front when available, and let
+    # ``rpc.acp`` drop blocks for uncached agents lacking ``embeddedContext``.
+    prompt, attachments = _prepare_prompt_payload(
+        output_view, prompt, source_view,
+        force_selection=force_selection,
+        allow_embedded=_cached_supports_embedded(cmd) is not False,
+        log_scope='worker',
+        window_id=window.id() if window is not None else None,
+    )
 
     _run_acp_worker(
         cmd, prompt, model, session_prompt, work_dir, env, timeout,
         session_id, output_view, settings, _load_permissions(settings),
-        auth,
+        auth, attachments,
     )
 
 # Daemon thread
@@ -1264,7 +1333,10 @@ def _daemon_thread_main(
                     async_queue.task_done()
                     break
 
-                prompt_text = item
+                if isinstance(item, tuple):
+                    prompt_text, prompt_blocks = item
+                else:
+                    prompt_text, prompt_blocks = item, None
                 # Read the live session fields each iteration so a switch or
                 # reconnect scheduled on this loop is picked up, and refresh
                 # the output view so post-recreate turns (user closed the
@@ -1348,6 +1420,7 @@ def _daemon_thread_main(
                     on_session_info=_make_session_info_updater(state),
                     on_elicitation=_on_elicitation,
                     on_prompt_sent=lambda mid: state.set(prompt_msg_id=mid),
+                    extra_blocks=prompt_blocks,
                 )
                 if ok == PROMPT_OK:
                     state.set(session_prompt_pending=False)

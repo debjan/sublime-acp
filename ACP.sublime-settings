@@ -70,8 +70,25 @@
             "prompt": "Summarize with key points"
         },
     ],
-    // Automatically attach the current selection as context (@path:line-line or a code block)
+    // Automatically attach the current selection as context
+    //   false      - never (default)
+    //   "text"     - as @path:line-line, or a fenced block for unnamed views
+    //   "embedded" - as an embedded resource block, so the agent sees unsaved
+    //                buffer text; falls back to "text" when the agent does not
+    //                advertise promptCapabilities.embeddedContext
+    // `true` is accepted as an alias for "text".
     "attach_selection": false,
+
+    // Embed files for @path and @path:10-20 mentions in the prompt instead of
+    // sending just the reference. Requires promptCapabilities.embeddedContext;
+    // agents without it keep receiving plain text.
+    "embedded_context": false,
+
+    // Byte ceilings for embedded content. Exceeding either one sends a
+    // resource_link (uri + size) instead of the content, so the agent can still
+    // read the file itself.
+    "embedded_context_max_bytes": 65536,
+    "embedded_context_max_total_bytes": 131072,
 
     // Append markdown dividers (---) after each user prompt and agent reply
     "turn_dividers": true,

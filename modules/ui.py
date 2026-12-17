@@ -11,8 +11,10 @@ from typing import Any, Callable
 import sublime
 
 from ..protocol import TIMEOUT_EXCEPTIONS, acp_log
-from . import broadcast
+from . import broadcast, context
 from .config import (
+    EMBEDDED_BLOCK_DEFAULT,
+    EMBEDDED_TOTAL_DEFAULT,
     SESSION_PROMPT,
     STATUS_KEY_DAEMON,
     TURN_DIVIDER,
@@ -227,49 +229,134 @@ def resolve_work_dir(window: sublime.Window, source_view: sublime.View | None) -
 _MAX_ATTACH_SELECTIONS = 10
 
 
-def attach_selection_to_prompt(prompt: str, source_view: sublime.View,
-                               force: bool = False) -> str:
-    """Append the current selections or cursor context to the prompt.
+def resolve_attach_mode(force: bool = False) -> str:
+    """Return the selection attachment mode for the next prompt.
 
-    No-op when ``attach_selection`` is disabled in settings unless *force*
-    is set. With *force* (quick-action prompts), always appends the raw
-    selected text in a code fence. Otherwise, if ``source_view`` has
-    non-empty selections and a file name, appends ``@path:line-start-line-end``
-    per selection; if no file name, appends the selected text in a code fence.
-    At most ``_MAX_ATTACH_SELECTIONS`` selections are attached.
+    ``attach_selection`` accepts ``false``, ``true`` (an alias for ``'text'``
+    kept for existing settings files), ``'text'`` and ``'embedded'``. Unknown
+    values are treated as disabled rather than raising, so a typo degrades to
+    today's behaviour. *force* (quick-action prompts) attaches the selection
+    even when the setting is disabled, which is the historical behaviour.
 
     Args:
-        prompt: The original prompt text.
-        source_view: The view whose selections to attach.
-        force: Bypass the ``attach_selection`` setting and embed the raw
-            selection text.
+        force: Whether the caller forces selection attachment.
 
     Returns:
-        The augmented prompt string.
+        ``'none'``, ``'text'`` or ``'embedded'``.
     """
-    if source_view is None:
-        return prompt
-    if not force and not settings().get('attach_selection', False):
-        return prompt
-    if not (regions := [r for r in source_view.sel() if not r.empty()]):
-        return prompt
-    if force or not source_view.file_name():
-        blocks = '\n'.join(
-            f'```\n{source_view.substr(r)}\n```'
-            for r in regions[:_MAX_ATTACH_SELECTIONS]
+    raw = settings().get('attach_selection', False)
+    if raw is True:
+        raw = 'text'
+    if raw not in ('text', 'embedded'):
+        return 'text' if force else 'none'
+    return raw
+
+
+def _abs_path(path: str) -> str:
+    """Return the resolved absolute form of *path*, or *path* unchanged."""
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return path
+
+
+def build_prompt_payload(prompt: str, source_view: sublime.View | None,
+                         mode: str = 'none',
+                         force: bool = False,
+                         allow_embedded: bool = True) -> tuple[str, list[dict[str, Any]]]:
+    """Append selection references to *prompt* and build embedded blocks.
+
+    Selection references name whole lines and embedded bodies are sliced on line
+    boundaries, so a body always matches the ``path:start-end`` reference next to
+    it. In ``'text'`` mode the result is the historical format:
+    ``@path:10-20`` references for named views, fenced raw text for unnamed
+    ones. In ``'embedded'`` mode the references stay in the text and the content
+    also travels as ``resource`` blocks, which keeps the agent working when it
+    cannot read the file itself.
+
+    Mention embedding (``embedded_context``) is independent of *mode*: typed
+    ``@path`` references are embedded even when no selection is attached.
+
+    Main thread only: reads view contents, and hands live buffer text to the
+    block builder for open files with unsaved changes.
+
+    Args:
+        prompt: Original prompt text.
+        source_view: View whose selections to attach; may be ``None``.
+        mode: ``'none'``, ``'text'`` or ``'embedded'``; see
+            :func:`resolve_attach_mode`.
+        force: Embed or fence the raw selection even when *source_view* has a
+            file name, as quick actions do.
+        allow_embedded: ``False`` when the agent is known not to advertise
+            ``embeddedContext``, which skips building ``resource`` blocks.
+            One-shot prompts leave this ``True`` and let ``rpc.acp`` drop the
+            blocks after ``initialize`` reveals the real capabilities.
+
+    Returns:
+        ``(prompt_text, blocks)`` where *blocks* is empty unless embedded
+        content could be built.
+    """
+    embed_mentions = allow_embedded and bool(settings().get('embedded_context', False))
+    if mode == 'none' and not embed_mentions:
+        return prompt, []
+
+    text = prompt
+    mentions: list[context.Mention] = []
+    overrides: dict[str, str] = {}
+    window = source_view.window() if source_view is not None else None
+
+    if mode != 'none' and source_view is not None:
+        all_regions = [r for r in source_view.sel() if not r.empty()]
+        regions = all_regions[:_MAX_ATTACH_SELECTIONS]
+        path = source_view.file_name()
+        if regions:
+            if path is None or (mode == 'text' and force):
+                fenced = '\n'.join(f'```\n{source_view.substr(r)}\n```' for r in regions)
+                text = f'{prompt}\n{fenced}'
+            else:
+                resolved = _abs_path(path)
+                refs = []
+                for region in regions:
+                    start = source_view.rowcol(region.begin())[0] + 1
+                    end = source_view.rowcol(region.end())[0] + 1
+                    refs.append(f'@{path}:{start}-{end}')
+                    if allow_embedded and mode == 'embedded':
+                        mentions.append(context.Mention(resolved, start, end))
+                if len(all_regions) > _MAX_ATTACH_SELECTIONS:
+                    refs.append(f'(+{len(all_regions) - _MAX_ATTACH_SELECTIONS} more)')
+                text = f'{prompt} {" ".join(refs)}'
+                if allow_embedded and mode == 'embedded' and source_view.is_dirty():
+                    overrides[resolved] = source_view.substr(
+                        sublime.Region(0, source_view.size())
+                    )
+
+    if embed_mentions:
+        base_dir = (
+            resolve_work_dir(window, source_view) if window is not None
+            else str(Path.cwd())
         )
-        return f'{prompt}\n{blocks}'
-    path = source_view.file_name()
+        for mention in context.parse_mentions(prompt):
+            mention_path = context.resolve_path(mention.path, base_dir)
+            if mention_path is None:
+                acp_log('context', f'ignoring unresolved mention: {mention.path!r}')
+                continue
+            mentions.append(context.Mention(mention_path, mention.start, mention.end))
+            buffer = window.find_open_file(mention_path) if window is not None else None
+            if buffer is not None and buffer.is_dirty():
+                overrides[mention_path] = buffer.substr(
+                    sublime.Region(0, buffer.size())
+                )
 
-    def _ref(region) -> str:
-        start = source_view.rowcol(region.begin())[0] + 1
-        end = source_view.rowcol(region.end())[0] + 1
-        return f'@{path}:{start}-{end}'
+    if not mentions:
+        return text, []
 
-    refs = [_ref(r) for r in regions[:_MAX_ATTACH_SELECTIONS]]
-    if len(regions) > _MAX_ATTACH_SELECTIONS:
-        refs.append(f'(+{len(regions) - _MAX_ATTACH_SELECTIONS} more)')
-    return f'{prompt} {" ".join(refs)}'
+    blocks = context.blocks_for(
+        mentions,
+        per_block=settings().get('embedded_context_max_bytes', EMBEDDED_BLOCK_DEFAULT),
+        total=settings().get('embedded_context_max_total_bytes', EMBEDDED_TOTAL_DEFAULT),
+        overrides=overrides,
+    )
+    return text, blocks
 
 
 def open_split_for_output(window: sublime.Window, output_view: sublime.View) -> None:
@@ -455,15 +542,37 @@ def append_turn_end(view: sublime.View, started: float,
 
 def append_prompt_turn(view: sublime.View, prompt: str,
                        source_view: sublime.View | None = None,
-                       force_selection: bool = False) -> None:
-    """Append the user's prompt followed by a divider before the response."""
+                       force_selection: bool = False,
+                       attachments: list[dict[str, Any]] | None = None) -> None:
+    """Append the user's prompt followed by a divider before the response.
+
+    Args:
+        view: Output view to append to.
+        prompt: Prompt text as typed, before selection references are added.
+        source_view: View whose selection is shown as context.
+        force_selection: Mirror :func:`build_prompt_payload`'s forced attachment.
+        attachments: Embedded blocks that were actually sent, listed as a
+            one-line summary so the user can audit what left the editor.
+    """
     divider = TURN_DIVIDER if dividers_enabled() else '\n'
     block = f'> **User**: {prompt}{divider}'
     append_to_output_view(view, block)
-    if source_view is not None:
-        if sel_display := attach_selection_to_prompt('', source_view, force=force_selection):
-            sel_display = sel_display.lstrip()
+    mode = resolve_attach_mode(force_selection)
+    unnamed_embedded = (
+        mode == 'embedded' and source_view is not None and source_view.file_name() is None
+    )
+    if source_view is not None and (mode != 'embedded' or not attachments or unnamed_embedded):
+        # The transcript shows references, not the resource payload.
+        display_mode = 'none' if mode == 'none' else 'text'
+        sel_display, _ = build_prompt_payload(
+            '', source_view, mode=display_mode, force=force_selection,
+            allow_embedded=False,
+        )
+        if sel_display := sel_display.lstrip():
             append_to_output_view(view, f'{sel_display}\n{divider}')
+    if attachments:
+        if summary := context.describe_blocks(attachments):
+            append_to_output_view(view, f'*[attached: {summary}]*\n{divider}')
 
 
 def window_by_id(window_id):

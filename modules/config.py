@@ -27,6 +27,9 @@ MAX_HINT_LENGTH = 120              # max completion annotation chars (long hints
 TURN_DIVIDER = '\n\n---\n\n'  # markdown divider between turns
 TURN_SIGNATURE_DEFAULT = True  # append an HTML comment with end time and duration
 
+EMBEDDED_BLOCK_DEFAULT = 65536    # max bytes of one embedded resource block
+EMBEDDED_TOTAL_DEFAULT = 131072   # max bytes of embedded context per prompt
+
 DEFAULT_PERMISSIONS = {'auto_allow': ['read*'], 'auto_reject': [], 'sensitive_globs': ['.env', '*.pem', '*key*', 'secrets.*']}  # default auto-allow / auto-reject rules; sensitive reads always prompt
 DEFAULT_SENSITIVE_GLOBS = DEFAULT_PERMISSIONS['sensitive_globs']  # fnmatch globs (basename or full path) forcing a prompt for fs reads
 

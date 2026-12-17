@@ -24,6 +24,7 @@ from ..protocol import (
     cleanup_process,
     resolve_session,
     spawn_subprocess,
+    supports_embedded_context,
 )
 from .permissions import is_sensitive_path, resolve_permission, sensitive_globs
 
@@ -1354,6 +1355,7 @@ async def send_prompt_and_stream(
     on_session_info: Any | None = None,
     on_elicitation: Any | None = None,
     on_prompt_sent: Any | None = None,
+    extra_blocks: list[dict[str, Any]] | None = None,
 ) -> str:
     """Send a ``session/prompt`` and stream the response.
 
@@ -1407,6 +1409,10 @@ async def send_prompt_and_stream(
         on_prompt_sent: Optional callable ``on_prompt_sent(msg_id)``
             invoked with the ``session/prompt`` request ID once assigned,
             so callers can target that request for cancellation.
+        extra_blocks: Optional content blocks appended after the prompt text,
+            used for embedded file content (``resource``) and links
+            (``resource_link``). Callers keep the same prompt text either way,
+            so dropping *extra_blocks* degrades to plain text.
 
     Returns:
         A status string describing the outcome of the prompt: ``PROMPT_OK``
@@ -1434,10 +1440,14 @@ async def send_prompt_and_stream(
             on_elicitation,
         )
 
-    prompt_blocks: list[dict[str, str]] = []
+    prompt_blocks: list[dict[str, Any]] = []
     if session_prompt:
         prompt_blocks.append({'type': 'text', 'text': session_prompt})
     prompt_blocks.append({'type': 'text', 'text': prompt})
+    if extra_blocks:
+        prompt_blocks.extend(extra_blocks)
+        shapes = ', '.join(str(b.get('type', '?')) for b in prompt_blocks)
+        acp_log('rpc', f'prompt blocks: {shapes}')
 
     async with conn.swap_callbacks(
         on_notification,
@@ -1471,6 +1481,7 @@ async def acp(
     thoughts_mode: str = 'enabled',
     show_tool_calls: bool = True,
     diagnostics: dict[str, str] | None = None,
+    extra_blocks: list[dict[str, Any]] | None = None,
 ) -> tuple[str | None, str, str | None]:
     """Run a one-shot ACP prompt.
 
@@ -1500,6 +1511,10 @@ async def acp(
             reaches a terminal status as a single-line markdown task item.
         diagnostics: Optional dict populated with the failure reason when init
             fails (see :func:`_handle_init_phase`).
+        extra_blocks: Optional embedded content blocks built before the agent
+            was spawned. They are dropped when the agent does not advertise
+            ``promptCapabilities.embeddedContext``, so the prompt degrades to
+            plain text instead of failing.
 
     Returns:
         ``(session_id, status, session_error)`` where *status* is one of
@@ -1522,6 +1537,14 @@ async def acp(
         session_error = init_result.get('session_error')
         effective_session_prompt = session_prompt if opened_via == STATUS_NEW else None
 
+        agent_caps = (init_result.get('initialize_result') or {}).get('agentCapabilities') or {}
+        blocks = extra_blocks
+        if blocks and not supports_embedded_context(agent_caps):
+            acp_log('rpc', 'agent lacks embeddedContext - dropping prompt blocks')
+            if callback is not None:
+                callback('*[agent lacks embeddedContext - attached blocks dropped]*\n\n')
+            blocks = None
+
         await send_prompt_and_stream(
             conn, sid, prompt, effective_session_prompt,
             callback=callback, callback_timeout=callback_timeout,
@@ -1529,6 +1552,7 @@ async def acp(
             permissions_config=permissions_config,
             thoughts_mode=thoughts_mode,
             show_tool_calls=show_tool_calls,
+            extra_blocks=blocks,
         )
 
         status = opened_via if opened_via in (STATUS_NEW, STATUS_RESUMED, STATUS_LOADED) else STATUS_NEW

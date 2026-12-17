@@ -172,6 +172,12 @@ def supports_resume_or_load(agent_caps: dict | None) -> bool:
     return supports_resume(agent_caps) or supports_load(agent_caps)
 
 
+def supports_embedded_context(agent_caps: dict | None) -> bool:
+    """Return whether the agent accepts ``resource`` (embedded) prompt blocks."""
+    prompt_caps = (agent_caps or {}).get('promptCapabilities') or {}
+    return prompt_caps.get('embeddedContext') is True
+
+
 def supports_list(agent_caps: dict | None) -> bool:
     """Return whether the agent advertises ``session/list`` support."""
     sess_caps = (agent_caps or {}).get('sessionCapabilities') or {}
