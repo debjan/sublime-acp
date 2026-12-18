@@ -260,6 +260,12 @@ def _abs_path(path: str) -> str:
         return path
 
 
+def _context_base_dir(source_view: sublime.View | None) -> str:
+    """Return the directory used to resolve mentions and display attachments."""
+    window = source_view.window() if source_view is not None else None
+    return resolve_work_dir(window, source_view) if window is not None else str(Path.cwd())
+
+
 def build_prompt_payload(prompt: str, source_view: sublime.View | None,
                          mode: str = 'none',
                          force: bool = False,
@@ -331,10 +337,7 @@ def build_prompt_payload(prompt: str, source_view: sublime.View | None,
                     )
 
     if embed_mentions:
-        base_dir = (
-            resolve_work_dir(window, source_view) if window is not None
-            else str(Path.cwd())
-        )
+        base_dir = _context_base_dir(source_view)
         for mention in context.parse_mentions(prompt):
             mention_path = context.resolve_path(mention.path, base_dir)
             if mention_path is None:
@@ -551,12 +554,10 @@ def append_prompt_turn(view: sublime.View, prompt: str,
         prompt: Prompt text as typed, before selection references are added.
         source_view: View whose selection is shown as context.
         force_selection: Mirror :func:`build_prompt_payload`'s forced attachment.
-        attachments: Embedded blocks that were actually sent, listed as a
-            one-line summary so the user can audit what left the editor.
+        attachments: Embedded blocks that were actually sent, listed with file
+            links so the user can audit what left the editor.
     """
-    divider = TURN_DIVIDER if dividers_enabled() else '\n'
-    block = f'> **User**: {prompt}{divider}'
-    append_to_output_view(view, block)
+    sections = [f'> **User**: {prompt}']
     mode = resolve_attach_mode(force_selection)
     unnamed_embedded = (
         mode == 'embedded' and source_view is not None and source_view.file_name() is None
@@ -569,10 +570,20 @@ def append_prompt_turn(view: sublime.View, prompt: str,
             allow_embedded=False,
         )
         if sel_display := sel_display.lstrip():
-            append_to_output_view(view, f'{sel_display}\n{divider}')
+            sections.append(sel_display)
     if attachments:
-        if summary := context.describe_blocks(attachments):
-            append_to_output_view(view, f'*[attached: {summary}]*\n{divider}')
+        if attached := context.format_attached_blocks(
+            attachments, _context_base_dir(source_view),
+        ):
+            sections.append(attached)
+    text = '\n\n'.join(sections)
+    if dividers_enabled():
+        text += TURN_DIVIDER
+    elif len(sections) > 1:
+        text += '\n\n'
+    else:
+        text += '\n'
+    append_to_output_view(view, text)
 
 
 def window_by_id(window_id):

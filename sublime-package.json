@@ -81,9 +81,35 @@
               "description": "Custom session prompt prepended to agent session."
             },
             "attach_selection": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "enum": ["text", "embedded"],
+                  "description": "Attach the current selection as context: 'text' as @path:line-line (or a fenced block for unnamed views), 'embedded' as a resource block with the file content (including unsaved buffer text; falls back to 'text' when the agent lacks embeddedContext)."
+                },
+                {
+                  "type": "boolean",
+                  "description": "false disables selection attachment; true is accepted as an alias for 'text'."
+                }
+              ],
+              "default": false
+            },
+            "embedded_context": {
               "type": "boolean",
               "default": false,
-              "description": "Automatically attach the current selection as context (@path:line-line or a code block)."
+              "description": "Embed files for @path and @path:10-20 mentions in the prompt instead of sending just the reference. Requires promptCapabilities.embeddedContext; agents without it keep receiving plain text."
+            },
+            "embedded_context_max_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 65536,
+              "description": "Byte ceiling for one embedded content block. Larger files are sent as a resource_link (URI, name, MIME type, size) so the agent can still read the file itself."
+            },
+            "embedded_context_max_total_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 131072,
+              "description": "Byte ceiling for all embedded content blocks of one prompt. Content past the budget is sent as a resource_link."
             },
             "turn_dividers": {
               "type": "boolean",

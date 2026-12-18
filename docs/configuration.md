@@ -66,7 +66,7 @@ Agents that advertise `promptCapabilities.embeddedContext` accept file content i
 
 Content that cannot be embedded degrades instead of failing: files over `embedded_context_max_bytes`, binaries and exhausted per-turn budgets are sent as a `resource_link` (URI, name, MIME type, size) so the agent can still read them on its own. Agents without `embeddedContext` receive exactly the same prompt text as before - the blocks are dropped before sending, and `attach_selection: "embedded"` behaves like `"text"`.
 
-The output view lists what was actually attached (`[attached: rpc.py:1276-1291]`), and the debug log records the block shape of every prompt (`prompt blocks: text, resource`).
+The output view lists what was actually attached under `**Attached:**` with file links (such as `[modules/rpc.py](modules/rpc.py#L1276-L1291)`), and the debug log records the block shape of every prompt (`prompt blocks: text, resource`).
 
 Flash settings never take focus. A turn that ends (or a prompt that blocks while the agent works) never raises a window: the owning window gets a desktop toast named after its project folder (only while more than one window is open), and a prompt panel stays queued until you focus that window. Nothing is sent while another Sublime window has focus; on Windows the toast is also skipped while you are looking at the owning window itself. macOS and Linux cannot read which application is frontmost, so they still notify there - a redundant toast beats a missed one.
 

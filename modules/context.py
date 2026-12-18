@@ -7,7 +7,8 @@ import os
 import re
 from pathlib import Path
 from typing import Any, NamedTuple
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 from ..protocol import acp_log
 
@@ -18,7 +19,13 @@ _MIME_OVERRIDES = {
     '.py': 'text/x-python',
     '.md': 'text/markdown',
     '.toml': 'text/x-toml',
-    '.sublime-settings': 'application/json',
+}
+
+# ``.sublime-*`` files are JSON, except for these other formats.
+_SUBLIME_NON_JSON_SUFFIXES = {
+    '.sublime-package',  # zip archive
+    '.sublime-snippet',  # XML
+    '.sublime-syntax',   # YAML
 }
 
 # Bytes inspected for a NUL to tell text from binary.
@@ -72,9 +79,11 @@ def resolve_path(raw: str, base_dir: str) -> str | None:
 
 def guess_mime(path: str) -> str:
     """Return a MIME type for *path*, defaulting to ``text/plain``."""
-    override = _MIME_OVERRIDES.get(Path(path).suffix.lower())
-    if override:
+    suffix = Path(path).suffix.lower()
+    if override := _MIME_OVERRIDES.get(suffix):
         return override
+    if suffix.startswith('.sublime-') and suffix not in _SUBLIME_NON_JSON_SUFFIXES:
+        return 'application/json'
     guessed, _ = mimetypes.guess_type(path)
     return guessed or 'text/plain'
 
@@ -279,22 +288,57 @@ def blocks_for(
     return blocks
 
 
-def describe_blocks(blocks: list[dict[str, Any]]) -> str:
-    """Return a one-line human summary of *blocks* for the output view."""
-    parts = []
+def _attachment_link(uri: str, base_dir: str | None) -> tuple[str, str] | None:
+    """Return ``(label, href)`` for a file URI, relative to *base_dir*."""
+    parsed = urlsplit(uri)
+    if parsed.scheme != 'file':
+        return None
+    raw_path = unquote(parsed.path)
+    if parsed.netloc and parsed.netloc != 'localhost':
+        raw_path = f'//{parsed.netloc}{raw_path}'
+    try:
+        resolved = Path(url2pathname(raw_path)).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if not resolved.is_file():
+        return None
+    label = resolved.as_posix()
+    if base_dir:
+        try:
+            label = resolved.relative_to(Path(base_dir).resolve()).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            label = resolved.as_posix()
+    href = f'{label}#{parsed.fragment}' if parsed.fragment else label
+    return label, href
+
+
+def format_attached_blocks(blocks: list[dict[str, Any]],
+                           base_dir: str | None = None) -> str:
+    """Return an ``**Attached:**`` markdown list of *blocks* for the output view."""
+    items: list[str] = []
     for block in blocks:
         kind = block.get('type')
         if kind == 'text':
             continue
         if kind == 'resource_link':
-            parts.append(str(block.get('name') or block.get('uri') or 'link'))
-            continue
-        uri = str((block.get('resource') or {}).get('uri') or '')
-        path, _, fragment = uri.partition('#')
-        name = unquote(path.rstrip('/').rsplit('/', 1)[-1] or path)
-        if fragment:
-            parts.append(f'{name}:{fragment.lstrip("L").replace("-L", "-")}')
+            resource = block
+            uri = str(block.get('uri') or '')
+        elif kind == 'resource':
+            resource = block.get('resource') or {}
+            uri = str(resource.get('uri') or '')
         else:
-            text = str((block.get('resource') or {}).get('text') or '')
-            parts.append(f'{name} ({len(text.splitlines())} lines)')
-    return ', '.join(parts)
+            continue
+        link = _attachment_link(uri, base_dir)
+        if link is None:
+            name = str(block.get('name') or uri or 'link')
+            items.append(f'- {name}')
+            continue
+        label, href = link
+        item = f'- [{label}]({href})'
+        if kind == 'resource' and '#' not in uri:
+            text = str(resource.get('text') or '')
+            item += f' ({len(text.splitlines())} lines)'
+        items.append(item)
+    if not items:
+        return ''
+    return '**Attached:**\n\n' + '\n'.join(items)
