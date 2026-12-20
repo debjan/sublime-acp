@@ -7,6 +7,11 @@
         //     "args": ["acp"],
         // },
         // {
+        //     "title": "Kit",
+        //     "cmd": "kit",
+        //     "args": ["acp"],
+        // },
+        // {
         //     "title": "Pi",
         //     "cmd": "pi-acp",
         //     "env": {
