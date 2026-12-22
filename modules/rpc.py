@@ -129,6 +129,9 @@ def _read_file_range(file_path: Path, line: int | None, limit: int | None) -> tu
     plugin's own byte/line caps cut the output short. An explicit agent
     ``limit`` paginates instead and never counts as truncation on its own.
     """
+    with open(file_path, 'rb') as probe:
+        if b'\x00' in probe.read(4096):
+            raise ValueError(f'{file_path.name!r} is a binary file and cannot be read as text')
     with open(file_path, 'r', encoding='utf-8') as f:
         start = max(0, (line - 1) if line else 0)
         for _ in itertools.islice(f, start):

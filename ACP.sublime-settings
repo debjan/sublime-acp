@@ -111,7 +111,8 @@
     "git_turn_summary": "counts",
 
     // Save worktree + index state after each daemon turn as a Git ref.
-    // Keeps the latest 100 refs under refs/acp/checkpoints; ignored files are omitted.
+    // Keeps the latest 100 refs under refs/acp/checkpoints; ignored files and
+    // oversized or over-budget untracked files are omitted.
     "git_turn_checkpoints": false,
 
     // Open checkpoint diffs with the configured Git GUI difftool instead of a Sublime tab.

@@ -149,7 +149,7 @@
             "git_turn_checkpoints": {
               "type": "boolean",
               "default": false,
-              "description": "Save worktree and index state after each daemon turn under refs/acp/checkpoints/. Keeps the latest 100 refs; ignored files are omitted."
+              "description": "Save worktree and index state after each daemon turn under refs/acp/checkpoints/. Keeps the latest 100 refs; ignored files and oversized or over-budget untracked files are omitted."
             },
             "git_guitool_checkpoints": {
               "type": "boolean",

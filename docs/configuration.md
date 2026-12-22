@@ -55,7 +55,7 @@ With more than one entry, a quick panel lets you pick; a single entry is auto-se
 ]
 ```
 
-Checkpoints saved by `git_turn_checkpoints` can be browsed with **ACP: Checkpoint Diff** (command palette): pick a checkpoint to open a read-only tab showing `git diff` against its turn baseline (or prior checkpoint). Set `git_guitool_checkpoints` to `true` to use the configured Git diff `guitool` instead. Untracked files Git cannot read - typically locked by another application - are skipped so the rest of the checkpoint is still saved.
+Checkpoints saved by `git_turn_checkpoints` can be browsed with **ACP: Checkpoint Diff** (command palette): pick a checkpoint to open a read-only tab showing `git diff` against its turn baseline (or prior checkpoint). Set `git_guitool_checkpoints` to `true` to use the configured Git diff `guitool` instead. Untracked files Git cannot read - typically locked by another application - are skipped so the rest of the checkpoint is still saved; untracked files over 1 MB, more than 200 per checkpoint, or beyond 10 MB total are omitted too, so unignoring a large directory cannot flood Git.
 
 ### Embedded context
 

@@ -487,7 +487,7 @@ def new_daemon_session(window_id: int, on_done: Callable | None = None) -> None:
         def _apply():
             _finish_session_change(
                 state, cmd, new_sid, ok, error,
-                lambda sid: f'\n*[Started new session: {sid}]*\n',
+                lambda sid: f'\n*[Started new session: {sid}]*\n\n',
                 lambda sid: f'ACP: Started new session {sid[-8:]}',
                 lambda err: f'\n**[Could not start new session: {err or "unknown error"}]**\n',
                 lambda err: f'ACP: Could not start new session: {err or "unknown error"}',
@@ -591,7 +591,7 @@ def adopt_manual_session(window_id: int, method: str, params: dict, result) -> N
     if method == 'session/new':
         new_sid = result.get('sessionId') if isinstance(result, dict) else None
         note, status, prompt_pending = (
-            '\n*[Started new session: {sid}]*\n',
+            '\n*[Started new session: {sid}]*\n\n',
             'ACP: Started new session {short}',
             True,
         )

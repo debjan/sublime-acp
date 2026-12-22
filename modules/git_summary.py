@@ -28,6 +28,11 @@ MAX_LINES_PER_FILE = 100
 MAX_TOTAL_CHARS = 12000
 MAX_CHECKPOINT_FILES = 100
 MAX_CHECKPOINT_BYTES = 200_000
+MAX_CHECKPOINT_UNTRACKED_FILE_BYTES = 1_000_000
+MAX_CHECKPOINT_UNTRACKED_TOTAL_BYTES = 10_000_000
+MAX_CHECKPOINT_UNTRACKED_FILES = 200
+MAX_FINGERPRINT_FILE_BYTES = 10_000_000
+GIT_ADD_MAX_ARGS_CHARS = 16_000
 
 GIT_SUMMARY_OFF = 'off'
 GIT_SUMMARY_COUNTS = 'counts'
@@ -148,9 +153,9 @@ def _new_checkpoint_paths(status: str) -> list[str]:
     return paths
 
 
-def _add_untracked_paths(repo_root: str, paths: list[str],
+def _add_untracked_batch(repo_root: str, paths: list[str],
                          env: dict[str, str]) -> list[str]:
-    """Stage *paths* into the temporary index, skipping paths Git cannot read."""
+    """Stage one batch, bisecting to isolate paths Git cannot read."""
     if not paths:
         return []
     try:
@@ -158,19 +163,78 @@ def _add_untracked_paths(repo_root: str, paths: list[str],
     except RuntimeError as exc:
         if 'timed out' in str(exc):
             raise
-        skipped: list[str] = []
-        for path in paths:
-            try:
-                _run_git_required(repo_root, 'add', '-f', '--', path, env=env)
-            except RuntimeError:
-                skipped.append(path)
-        if skipped:
-            acp_log(
-                'git_summary',
-                f'checkpoint skipped unreadable paths: {", ".join(skipped)}',
-            )
-        return skipped
+        if len(paths) == 1:
+            return paths
+        mid = len(paths) // 2
+        return (
+            _add_untracked_batch(repo_root, paths[:mid], env)
+            + _add_untracked_batch(repo_root, paths[mid:], env)
+        )
     return []
+
+
+def _add_untracked_paths(repo_root: str, paths: list[str],
+                         env: dict[str, str]) -> list[str]:
+    """Stage *paths* into the temporary index within size/count budgets.
+
+    Unignoring a large directory (for example by editing ``.gitignore``) can
+    turn thousands of files into untracked paths. Skipping files that are too
+    large or beyond the per-checkpoint budget keeps Git from hashing and
+    writing all of them on every turn.
+    """
+    if not paths:
+        return []
+    accepted: list[str] = []
+    total_bytes = 0
+    skipped_large = 0
+    skipped_budget = 0
+    for path in paths:
+        if len(accepted) >= MAX_CHECKPOINT_UNTRACKED_FILES:
+            skipped_budget += 1
+            continue
+        full = os.path.join(repo_root, *path.split('/'))
+        try:
+            size = os.lstat(full).st_size
+        except OSError:
+            size = 0
+        if size > MAX_CHECKPOINT_UNTRACKED_FILE_BYTES:
+            skipped_large += 1
+            continue
+        if total_bytes + size > MAX_CHECKPOINT_UNTRACKED_TOTAL_BYTES:
+            skipped_budget += 1
+            continue
+        accepted.append(path)
+        total_bytes += size
+    if skipped_large or skipped_budget:
+        acp_log(
+            'git_summary',
+            f'checkpoint skipped untracked files (large={skipped_large}, '
+            f'over budget={skipped_budget})',
+        )
+    if not accepted:
+        return []
+    batches: list[list[str]] = []
+    batch: list[str] = []
+    chars = 0
+    for path in accepted:
+        extra = len(path) + 1
+        if batch and chars + extra > GIT_ADD_MAX_ARGS_CHARS:
+            batches.append(batch)
+            batch = []
+            chars = 0
+        batch.append(path)
+        chars += extra
+    if batch:
+        batches.append(batch)
+    skipped: list[str] = []
+    for batch in batches:
+        skipped.extend(_add_untracked_batch(repo_root, batch, env))
+    if skipped:
+        acp_log(
+            'git_summary',
+            f'checkpoint skipped unreadable paths: {", ".join(skipped)}',
+        )
+    return skipped
 
 
 def _parse_timestamp(text: str) -> int:
@@ -270,9 +334,10 @@ def create_checkpoint(work_dir: str, session_id: str | None, agent_name: str,
     Git's stash object keeps staged and unstaged state without changing
     ``HEAD``, the real index, or the worktree. New non-ignored files are
     included using a temporary index; unreadable ones (file locked by
-    another application, say) are skipped instead of failing the checkpoint.
-    A baseline ref captures pre-turn state and records ``HEAD`` when the
-    worktree is clean.
+    another application, say) and oversized or over-budget untracked files
+    are skipped instead of failing or stalling the checkpoint. A baseline
+    ref captures pre-turn state and records ``HEAD`` when the worktree is
+    clean.
 
     Args:
         work_dir: Working directory inside or at the Git repository.
@@ -311,6 +376,7 @@ def create_checkpoint(work_dir: str, session_id: str | None, agent_name: str,
             os.unlink(temp_index)
         env = os.environ.copy()
         env['GIT_INDEX_FILE'] = temp_index
+        env['GIT_LITERAL_PATHSPECS'] = '1'
 
         status = _run_git_required(repo_root, 'status', '--porcelain=v1', '-z', '--untracked-files=all')
         if new_paths := _new_checkpoint_paths(status):
@@ -529,6 +595,9 @@ def _read_worktree(
     """
     try:
         full = os.path.join(work_dir, *path.split('/'))
+        st = os.stat(full)
+        if st.st_size > MAX_FINGERPRINT_FILE_BYTES:
+            return f'stat:{st.st_size}:{st.st_mtime_ns}', None, False
         digest_obj = hashlib.sha1()
         prefix = bytearray()
         oversized = False
@@ -624,6 +693,8 @@ def _new_file_patch(work_dir: str, path: str) -> str:
     """Render a file created during the turn as an all-additions patch."""
     try:
         full = os.path.join(work_dir, *path.split('/'))
+        if os.stat(full).st_size > MAX_FINGERPRINT_FILE_BYTES:
+            return ''
         with open(full, 'r', encoding='utf-8', errors='replace') as f:
             content = ''.join(islice(f, MAX_LINES_PER_FILE + 1))
     except Exception:
@@ -640,6 +711,8 @@ def _line_count(work_dir: str, path: str) -> int | None:
     """Count lines of the worktree file at *path*; ``None`` when unreadable."""
     try:
         full = os.path.join(work_dir, *path.split('/'))
+        if os.stat(full).st_size > MAX_FINGERPRINT_FILE_BYTES:
+            return None
         with open(full, 'r', encoding='utf-8', errors='replace') as f:
             return sum(1 for _ in f)
     except Exception:
